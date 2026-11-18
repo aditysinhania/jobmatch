@@ -1,0 +1,9 @@
+{
+  "name": "jobmatch-agent",
+  "private": true,
+  "scripts": {
+    "install:frontend": "npm --prefix frontend install",
+    "build": "npm --prefix frontend run build",
+    "start": "uvicorn backend.app.main:app --host 0.0.0.0 --port 3000"
+  }
+}

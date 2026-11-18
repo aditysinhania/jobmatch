@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+jobmatch.db
+frontend/node_modules/
+frontend/dist/
+.cache/
+*.log
+.DS_Store
+job_description.txt

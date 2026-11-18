@@ -1,0 +1,66 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jobmatch
+      POSTGRES_USER: jobmatch
+      POSTGRES_PASSWORD: change-me
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - jobmatch_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobmatch -d jobmatch"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobmatch:change-me@db:5432/jobmatch
+      SECRET_KEY: ${SECRET_KEY:-replace-me}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-replace-me}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+      INGESTION_INTERVAL_HOURS: ${INGESTION_INTERVAL_HOURS:-6}
+      INGESTION_MAX_RETRIES: ${INGESTION_MAX_RETRIES:-3}
+      INGESTION_RETRY_BACKOFF_SECONDS: ${INGESTION_RETRY_BACKOFF_SECONDS:-2}
+      PORT: 3000
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic -c backend/alembic.ini upgrade head && uvicorn backend.app.main:app --host 0.0.0.0 --port 3000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+      start_period: 60s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  worker:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobmatch:change-me@db:5432/jobmatch
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-replace-me}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+      INGESTION_INTERVAL_HOURS: ${INGESTION_INTERVAL_HOURS:-6}
+      INGESTION_MAX_RETRIES: ${INGESTION_MAX_RETRIES:-3}
+      INGESTION_RETRY_BACKOFF_SECONDS: ${INGESTION_RETRY_BACKOFF_SECONDS:-2}
+      WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-60}
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    command: ["python", "-m", "worker.main"]
+volumes:
+  jobmatch_pgdata:
+    name: jobmatch_agent_pgdata
