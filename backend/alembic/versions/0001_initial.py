@@ -2,7 +2,7 @@
 
 Revision ID: 0001_initial
 """
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision = "0001_initial"
@@ -12,6 +12,9 @@ depends_on = None
 
 
 def upgrade():
+    # Databases created by the application's old create_all() startup already have these tables.
+    if not context.is_offline_mode() and sa.inspect(op.get_bind()).has_table("jobs"):
+        return
     op.create_table(
         "jobs",
         sa.Column("id", sa.Integer(), primary_key=True),

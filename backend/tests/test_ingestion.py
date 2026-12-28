@@ -1,30 +1,146 @@
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+import asyncio
 
-from backend.app.database.db import Base, IngestionSchedule, Job
-from backend.app.ingestion.service import _apply_snapshot, _deduplicate
-from backend.app.ingestion.sources import RemotiveAdapter
-import backend.app.ingestion.service as ingestion_service
+import pytest
+from sqlalchemy import select
 
-
-def test_deduplicate_uses_source_identity():
-    items = [{"source_name": "remotive", "source_job_id": "1", "application_url": "https://a"}, {"source_name": "remotive", "source_job_id": "1", "application_url": "https://b"}]
-    assert len(_deduplicate(items)) == 1
+from backend.app.database.db import IngestionRun, IngestionSchedule, Job
+from backend.app.ingestion import service
+from backend.app.ingestion.locks import source_lock
+from backend.app.ingestion.sources import ADAPTERS, FetchResult, RemotiveAdapter
 
 
-def test_partial_snapshot_never_deactivates_existing_job(monkeypatch):
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    with Session(engine) as db:
-        monkeypatch.setattr(ingestion_service, "embed_text", lambda _: [0.0] * 384)
-        item = {"source_name": "remotive", "source_job_id": "old", "title": "Old", "company_name": "A", "description": "Python", "required_skills": ["Python"], "preferred_skills": [], "location": "Remote", "work_mode": "remote", "employment_type": "Full-time", "experience_level": "mid", "salary_range": None, "application_url": "https://old", "company_website": None, "publication_date": None, "content_hash": "old", "inferred_fields": []}
-        db.add(Job(**item, embedding_vector=[0.0] * 384, active=True))
-        db.commit()
-        _apply_snapshot(db, "remotive", RemotiveAdapter(), [], complete=False)
-        assert db.scalar(select(Job).where(Job.source_job_id == "old")).active is True
-        _apply_snapshot(db, "remotive", RemotiveAdapter(), [], complete=True)
-        assert db.scalar(select(Job).where(Job.source_job_id == "old")).active is False
-        schedule = IngestionSchedule(source_name="remotive")
-        db.add(schedule)
-        db.commit()
-        assert db.scalar(select(IngestionSchedule).where(IngestionSchedule.source_name == "remotive")) is not None
+def raw(i, **extra):
+    return {"id": i, "title": f"Engineer {i}", "url": f"https://example.com/{i}", "description": "Python", **extra}
+
+
+def run(db, monkeypatch, records, complete=True, error=None):
+    async def fetch(self, throttle=None):
+        return FetchResult(records=records, complete=complete, error=error)
+
+    monkeypatch.setattr(RemotiveAdapter, "fetch", fetch)
+    return asyncio.run(service.ingest_source(db, "remotive"))
+
+
+def jobs(db):
+    db.expire_all()
+    return {job.source_job_id: job for job in db.scalars(select(Job))}
+
+
+def schedule(db):
+    db.expire_all()
+    return db.scalar(select(IngestionSchedule))
+
+
+def test_insert_then_identical_run_counts_unchanged(db, monkeypatch):
+    assert run(db, monkeypatch, [raw(1), raw(2)])["inserted"] == 2
+    updated_at = jobs(db)["1"].updated_at
+    result = run(db, monkeypatch, [raw(1), raw(2)])
+    assert (result["inserted"], result["updated"], result["unchanged"]) == (0, 0, 2)
+    assert jobs(db)["1"].updated_at == updated_at
+
+
+@pytest.mark.parametrize("field,value", [("salary", "100k"), ("url", "https://example.com/new"),
+                                         ("candidate_required_location", "India")])
+def test_any_source_field_change_is_an_update(db, monkeypatch, field, value):
+    run(db, monkeypatch, [raw(1)])
+    assert run(db, monkeypatch, [raw(1, **{field: value})])["updated"] == 1
+
+
+def test_deactivation_needs_two_consecutive_complete_misses(db, monkeypatch):
+    run(db, monkeypatch, [raw(1), raw(2)])
+    assert run(db, monkeypatch, [raw(1)])["deactivated"] == 0
+    assert run(db, monkeypatch, [raw(1)])["deactivated"] == 1
+    assert jobs(db)["2"].active is False
+    assert run(db, monkeypatch, [raw(1), raw(2)])["updated"] == 1
+    assert jobs(db)["2"].active is True
+
+
+@pytest.mark.parametrize("records,complete,status", [
+    ([], True, "rejected"),
+    ([], False, "failed"),
+    ([raw(1)], False, "partial"),
+    ([raw(1), {"title": "no id"}, raw(3)], True, "partial"),
+    ([raw(1), raw(2, url=""), raw(3, url="")], True, "rejected"),
+])
+def test_untrustworthy_snapshots_never_deactivate(db, monkeypatch, records, complete, status):
+    run(db, monkeypatch, [raw(1), raw(2), raw(3)])
+    last_success = schedule(db).last_success_at
+    for _ in range(3):
+        result = run(db, monkeypatch, records, complete)
+        assert (result["status"], result["deactivated"]) == (status, 0)
+    assert all(job.active for job in jobs(db).values())
+    assert schedule(db).last_success_at == last_success
+
+
+def test_suspiciously_small_snapshot_never_deactivates(db, monkeypatch):
+    run(db, monkeypatch, [raw(i) for i in range(10)])
+    for _ in range(3):
+        assert run(db, monkeypatch, [raw(1)])["status"] == "partial"
+    assert all(job.active for job in jobs(db).values())
+
+
+def test_invalid_url_on_existing_job_keeps_it_active_and_unmodified(db, monkeypatch):
+    run(db, monkeypatch, [raw(1), raw(2), raw(3)])
+    for _ in range(3):
+        result = run(db, monkeypatch, [raw(1), raw(2, url=""), raw(3)])
+        assert (result["status"], result["rejected"], result["deactivated"]) == ("completed", 1, 0)
+    assert jobs(db)["2"].active and jobs(db)["2"].application_url == "https://example.com/2"
+    assert db.scalars(select(IngestionRun).order_by(IngestionRun.id.desc())).first().rejection_summary
+
+
+def test_bad_values_do_not_abort_the_run(db, monkeypatch):
+    result = run(db, monkeypatch, [raw(1, publication_date="soon"), raw(2, title="x" * 400),
+                                   raw(3, title="nul\x00byte"), raw(4, tags=7), "junk", raw(5)])
+    assert (result["inserted"], result["rejected"]) == (4, 2)
+    stored = jobs(db)
+    assert stored["1"].publication_date is None
+    assert len(stored["2"].title) == 240
+
+
+def test_embedding_failure_keeps_job_data_and_retries(db, monkeypatch):
+    def broken(texts):
+        raise RuntimeError("model unavailable")
+
+    working = service.embed_texts
+    monkeypatch.setattr(service, "embed_texts", broken)
+    result = run(db, monkeypatch, [raw(1), raw(2)])
+    assert (result["status"], result["inserted"], result["embedding_failed"]) == ("completed", 2, 2)
+    assert jobs(db)["1"].embedding_vector is None
+    monkeypatch.setattr(service, "embed_texts", working)
+    assert run(db, monkeypatch, [raw(1), raw(2)])["embedding_failed"] == 0
+    assert jobs(db)["1"].embedding_vector is not None
+
+
+def test_second_run_for_same_source_is_skipped(db, monkeypatch):
+    with source_lock(db.get_bind(), "remotive") as acquired:
+        assert acquired
+        assert run(db, monkeypatch, [raw(1)])["status"] == "skipped"
+        with source_lock(db.get_bind(), "arbeitnow") as other:
+            assert other
+    assert run(db, monkeypatch, [raw(1)])["status"] == "completed"
+
+
+def test_interrupted_run_is_closed_by_the_next_one(db, monkeypatch):
+    db.add(IngestionRun(source_name="remotive", status="running"))
+    db.commit()
+    run(db, monkeypatch, [raw(1)])
+    db.expire_all()
+    assert [r.status for r in db.scalars(select(IngestionRun).order_by(IngestionRun.id))] == ["failed", "completed"]
+
+
+def test_every_registered_source_has_a_rate_limit():
+    assert ADAPTERS["remotive"].rate_limit.max_requests <= 4
+    assert ADAPTERS["remotive"].rate_limit.min_interval_seconds >= 30
+
+
+def test_unstorable_characters_do_not_block_a_source(db, monkeypatch):
+    records = [raw(1, title="bad \ud800 char"), raw("a\x00b"), raw(3)]
+    for expected_inserted in (3, 0):
+        result = run(db, monkeypatch, records)
+        assert (result["status"], result["inserted"]) == ("completed", expected_inserted)
+
+
+def test_failed_remotive_run_backs_off_for_hours(db, monkeypatch):
+    run(db, monkeypatch, [], complete=False, error="503")
+    row = schedule(db)
+    assert (row.next_run_at - row.last_attempt_at).total_seconds() >= 7200

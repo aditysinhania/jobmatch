@@ -1,6 +1,11 @@
+import os
+
+import pytest
+
 from backend.app.retrieval.embeddings import EMBEDDING_DIMENSIONS, cosine_similarity, embed_text
 
 
+@pytest.mark.skipif(not os.getenv("RUN_MODEL_TESTS"), reason="downloads the model; set RUN_MODEL_TESTS=1")
 def test_fastembed_minilm_returns_384_dimensions():
     vector = embed_text("Python backend engineer using FastAPI")
     assert len(vector) == EMBEDDING_DIMENSIONS

@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 from pgvector.sqlalchemy import Vector
@@ -39,8 +39,8 @@ class Job(Base):
     title: Mapped[str] = mapped_column(String(240), index=True)
     company_name: Mapped[str] = mapped_column(String(200), index=True)
     description: Mapped[str] = mapped_column(Text, default="")
-    required_skills: Mapped[list] = mapped_column(JSON, default=list)
-    preferred_skills: Mapped[list] = mapped_column(JSON, default=list)
+    required_skills: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    preferred_skills: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     location: Mapped[str | None] = mapped_column(String(160), nullable=True)
     work_mode: Mapped[str] = mapped_column(String(30), default="unknown")
     employment_type: Mapped[str] = mapped_column(String(50), default="unknown")
@@ -53,28 +53,34 @@ class Job(Base):
     content_hash: Mapped[str] = mapped_column(String(64), default="")
     embedding_hash: Mapped[str] = mapped_column(String(64), default="")
     embedding_vector: Mapped[list | None] = mapped_column(Vector(settings.embedding_dimensions) if IS_POSTGRES else JSON, nullable=True)
-    inferred_fields: Mapped[list] = mapped_column(JSON, default=list)
+    inferred_fields: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    missed_snapshots: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+if IS_POSTGRES:
+    Index("ix_jobs_embedding_vector_hnsw", Job.embedding_vector, postgresql_using="hnsw", postgresql_ops={"embedding_vector": "vector_cosine_ops"})
+
+
 class CandidateProfile(Base):
     __tablename__ = "candidate_profiles"
+    __table_args__ = (UniqueConstraint("session_id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    session_id: Mapped[str] = mapped_column(String(120), index=True)
     full_name: Mapped[str] = mapped_column(String(180), default="Your profile")
     email: Mapped[str | None] = mapped_column(String(240), nullable=True)
     education: Mapped[str] = mapped_column(Text, default="")
     degree: Mapped[str] = mapped_column(String(160), default="")
     graduation_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
     work_experience: Mapped[str] = mapped_column(Text, default="")
-    technical_skills: Mapped[list] = mapped_column(JSON, default=list)
-    soft_skills: Mapped[list] = mapped_column(JSON, default=list)
-    preferred_roles: Mapped[list] = mapped_column(JSON, default=list)
-    preferred_locations: Mapped[list] = mapped_column(JSON, default=list)
-    preferred_employment_types: Mapped[list] = mapped_column(JSON, default=list)
-    preferred_experience_levels: Mapped[list] = mapped_column(JSON, default=list)
+    technical_skills: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    soft_skills: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    preferred_roles: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    preferred_locations: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    preferred_employment_types: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
+    preferred_experience_levels: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     remote_preference: Mapped[str] = mapped_column(String(30), default="any")
     career_interests: Mapped[str] = mapped_column(Text, default="")
     resume_text: Mapped[str] = mapped_column(Text, default="")
@@ -93,8 +99,9 @@ class SavedJob(Base):
 
 class UserSession(Base):
     __tablename__ = "sessions"
+    __table_args__ = (UniqueConstraint("session_id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    session_id: Mapped[str] = mapped_column(String(120), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
@@ -115,7 +122,7 @@ class ConversationMessage(Base):
     conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
     role: Mapped[str] = mapped_column(String(20))
     content: Mapped[str] = mapped_column(Text)
-    job_ids: Mapped[list] = mapped_column(JSON, default=list)
+    job_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
@@ -130,6 +137,10 @@ class IngestionRun(Base):
     inserted_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_count: Mapped[int] = mapped_column(Integer, default=0)
     deactivated_count: Mapped[int] = mapped_column(Integer, default=0)
+    unchanged_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    embedding_failed_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    rejection_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
@@ -139,16 +150,19 @@ class SourceRateLimit(Base):
     source_name: Mapped[str] = mapped_column(String(50), unique=True)
     next_allowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     request_count: Mapped[int] = mapped_column(Integer, default=0)
+    recent_requests: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
 class IngestionSchedule(Base):
     __tablename__ = "ingestion_schedules"
+    __table_args__ = (UniqueConstraint("source_name"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    source_name: Mapped[str] = mapped_column(String(50), unique=True, index=True)
+    source_name: Mapped[str] = mapped_column(String(50), index=True)
     next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 def get_db() -> Generator:
@@ -160,9 +174,6 @@ def get_db() -> Generator:
 
 
 def init_db() -> None:
-    Base.metadata.create_all(bind=engine)
+    """PostgreSQL schema is owned by Alembic. SQLite development databases are created directly."""
     if not IS_POSTGRES:
-        columns = {column["name"] for column in inspect(engine).get_columns("jobs")}
-        with engine.begin() as connection:
-            if "embedding_vector" not in columns:
-                connection.execute(text("ALTER TABLE jobs ADD COLUMN embedding_vector JSON"))
+        Base.metadata.create_all(bind=engine)

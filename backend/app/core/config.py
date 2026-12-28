@@ -20,8 +20,12 @@ class Settings(BaseSettings):
     ingestion_interval_hours: int = 6
     ingestion_max_retries: int = 3
     ingestion_retry_backoff_seconds: float = 2.0
-    ingestion_batch_size: int = 100
     ingestion_max_pages: int = 50
+    # Deactivation safety: a listing must be absent from this many consecutive complete snapshots.
+    ingestion_missed_snapshots_before_deactivation: int = 2
+    # A snapshot smaller than this fraction of the active listings is not trusted for deactivation.
+    ingestion_min_snapshot_ratio: float = 0.5
+    ingestion_embedding_batch_size: int = 32
     worker_poll_seconds: int = 60
 
     @field_validator("embedding_dimensions")

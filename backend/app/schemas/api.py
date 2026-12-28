@@ -94,4 +94,7 @@ class IngestionSummary(BaseModel):
     inserted: int
     updated: int
     deactivated: int
+    unchanged: int = 0
+    rejected: int = 0
+    embedding_failed: int = 0
     error: str | None = None

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,10 +13,10 @@ from sqlalchemy.orm import Session
 
 from backend.app.agent.tools import GroqNotConfigured, assistant_action, serialize_job
 from backend.app.core.config import settings
-from backend.app.database.db import CandidateProfile, Conversation, ConversationMessage, IngestionRun, Job, SavedJob, SessionLocal, UserSession, get_db, init_db
-from backend.app.ingestion.service import ingest_all_sources
+from backend.app.database.db import CandidateProfile, Conversation, ConversationMessage, Job, SavedJob, UserSession, get_db, init_db
+from backend.app.ingestion.service import request_run
+from backend.app.ingestion.sources import ADAPTERS
 from backend.app.retrieval.search import search_jobs
-from backend.app.retrieval.embeddings import embed_text, embedding_hash, embedding_text
 from backend.app.schemas.api import ChatRequest, ChatResponse, IngestionSummary, JobOut, ProfileIn, ProfileOut, ResumeOut, SearchRequest, SessionOut
 
 app = FastAPI(title=settings.app_name, version="0.1.0", description="Grounded AI job discovery APIs for JobMatch Agent")
@@ -48,31 +47,9 @@ def to_job_out(job: Job, score: float | None = None, explanation: str | None = N
     return JobOut.model_validate(serialize_job(job, score, explanation))
 
 
-def seed_demo_jobs(db: Session) -> None:
-    if db.scalar(select(Job.id).limit(1)):
-        return
-    now = utcnow()
-    fallback = [
-        ("remotive", "preview-python-fastapi", "Backend Engineer — Python & FastAPI", "Northstar Labs", "Build API products for a small platform team. You will own FastAPI services, PostgreSQL data models, background jobs, and observability.", ["Python", "FastAPI", "PostgreSQL", "Docker"], "Remote", "remote", "Full-time", "entry"),
-        ("remotive", "preview-react-product", "Product Engineer — React", "Common Thread", "Work across a React and TypeScript product surface with designers and backend engineers. Strong product thinking and frontend fundamentals matter.", ["React", "TypeScript", "JavaScript", "CSS"], "Remote — US & Canada", "remote", "Full-time", "mid"),
-        ("arbeitnow", "preview-ml-starter", "Junior Machine Learning Engineer", "Signal Works", "Join an applied ML team building evaluation pipelines, feature services, and Python tooling for customer-facing models.", ["Python", "Machine Learning", "SQL", "Pandas"], "Berlin / Hybrid", "hybrid", "Full-time", "entry"),
-        ("arbeitnow", "preview-data-analyst", "Data Analyst — Growth", "Wavelength", "Turn product and marketing data into decisions. Partner with growth teams on dashboards, experiments, SQL analysis, and clear communication.", ["SQL", "Analytics", "Tableau", "Python"], "Remote — Europe", "remote", "Full-time", "mid"),
-        ("remotive", "preview-java-spring", "Java Developer — Spring Boot", "Fjord Systems", "Design reliable services in Java and Spring Boot, collaborate on APIs, and contribute to a team that values thoughtful code reviews.", ["Java", "Spring Boot", "REST APIs", "PostgreSQL"], "Stockholm / Hybrid", "hybrid", "Full-time", "mid"),
-        ("remotive", "preview-design-intern", "Product Design Intern", "Good Form", "Learn in a cross-functional product studio, supporting user research, flows, prototypes, and design system upkeep.", ["Figma", "Prototyping", "User Research"], "Remote", "remote", "Internship", "internship"),
-        ("arbeitnow", "preview-platform-devops", "Platform Engineer", "Orbit Cloud", "Improve developer infrastructure with Kubernetes, Terraform, CI/CD, and pragmatic reliability practices.", ["Kubernetes", "Terraform", "AWS", "CI/CD"], "London / On-site", "on-site", "Full-time", "senior"),
-        ("remotive", "preview-content-strategy", "Content Strategist — B2B SaaS", "Northstar Labs", "Shape the editorial engine for a growing SaaS company with customer stories, thought leadership, and measurable distribution.", ["Content Strategy", "SEO", "Research"], "Remote", "remote", "Contract", "mid"),
-    ]
-    for source, source_id, title, company, description, skills, location, mode, employment, level in fallback:
-        vector_text = embedding_text(title=title, company_name=company, description=description, required_skills=skills, location=location)
-        db.add(Job(source_name=source, source_job_id=source_id, title=title, company_name=company, description=description, required_skills=skills, preferred_skills=[], location=location, work_mode=mode, employment_type=employment, experience_level=level, application_url="https://remotive.com/" if source == "remotive" else "https://www.arbeitnow.com/", publication_date=now - timedelta(days=len(fallback) % 5), last_seen_at=now, content_hash=hashlib.sha256(description.encode()).hexdigest(), embedding_hash=embedding_hash(vector_text), embedding_vector=embed_text(vector_text), inferred_fields=["experience_level"], active=True))
-    db.commit()
-
-
 @app.on_event("startup")
 def startup() -> None:
     init_db()
-    with SessionLocal() as db:
-        seed_demo_jobs(db)
 
 
 @app.get("/health")
@@ -232,11 +209,14 @@ def clear_history(x_session_id: str | None = Header(default=None), db: Session =
     return {"status": "cleared"}
 
 
-@app.post("/api/admin/ingest", response_model=list[IngestionSummary])
-async def ingest(x_admin_token: str | None = Header(default=None), db: Session = Depends(get_db)) -> list[IngestionSummary]:
+@app.post("/api/admin/ingest", response_model=list[IngestionSummary], status_code=202)
+def ingest(x_admin_token: str | None = Header(default=None), db: Session = Depends(get_db)) -> list[IngestionSummary]:
+    """Queue a run. The worker executes it under the same locks and rate limits as scheduled runs."""
     if x_admin_token != settings.admin_token:
         raise HTTPException(status_code=403, detail="Invalid admin token")
-    return [IngestionSummary(**summary) for summary in await ingest_all_sources(db)]
+    for source_name in ADAPTERS:
+        request_run(db, source_name)
+    return [IngestionSummary(source=name, status="queued", fetched=0, inserted=0, updated=0, deactivated=0) for name in ADAPTERS]
 
 
 frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
