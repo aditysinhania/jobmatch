@@ -18,32 +18,174 @@ def whole_word_match(needle: str, haystack: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle.lower())}(?![a-z0-9])", haystack.lower()))
 
 
-def score_job(job: Job, query: str = "", skills: list[str] | None = None, profile: CandidateProfile | None = None) -> tuple[float, str]:
+
+def _phrase_matches(phrase: str, text: str) -> bool:
+    phrase = (phrase or "").strip().lower()
+    text = (text or "").lower()
+    if not phrase or not text:
+        return False
+    return whole_word_match(phrase, text)
+
+
+def score_job(
+    job: Job,
+    query: str = "",
+    skills: list[str] | None = None,
+    profile: CandidateProfile | None = None,
+) -> tuple[float, str]:
+
     skills = skills or []
-    q_tokens = tokens(f"{query} {' '.join(skills)}")
-    corpus = " ".join([job.title, job.company_name, job.description, *(job.required_skills or []), job.location or ""]).lower()
-    title_tokens = tokens(job.title)
-    skill_hits = [s for s in (job.required_skills or []) if any(whole_word_match(t, s) or whole_word_match(t, corpus) for t in tokens(s)) and (not q_tokens or tokens(s) & q_tokens)]
-    overlap = len(q_tokens & tokens(corpus)) / max(1, len(q_tokens))
-    title_signal = len(q_tokens & title_tokens) / max(1, len(q_tokens))
-    profile_skills = set(tokens(" ".join(profile.technical_skills))) if profile else set()
-    job_skills = set(tokens(" ".join(job.required_skills or [])))
-    profile_overlap = len(profile_skills & job_skills) / max(1, len(job_skills)) if profile_skills else 0
-    preferred_roles = tokens(" ".join(profile.preferred_roles)) if profile else set()
-    role_signal = len(preferred_roles & tokens(job.title)) / max(1, len(preferred_roles)) if preferred_roles else 0
-    score = 0.42 * overlap + 0.18 * title_signal + 0.25 * profile_overlap + 0.15 * role_signal
-    if not query and not skills and profile:
-        score = 0.7 * profile_overlap + 0.3 * role_signal
+
+    title = job.title or ""
+    description = job.description or ""
+    required_skills = job.required_skills or []
+    job_location = job.location or ""
+
+    corpus = " ".join([
+        title,
+        description,
+        " ".join(required_skills),
+        job.company_name or "",
+    ])
+
+    # 1. Search relevance
+    query_tokens = tokens(f"{query} {' '.join(skills)}")
+    corpus_tokens = tokens(corpus)
+    title_tokens = tokens(title)
+
+    query_overlap = (
+        len(query_tokens & corpus_tokens) / max(1, len(query_tokens))
+    )
+
+    title_overlap = (
+        len(query_tokens & title_tokens) / max(1, len(query_tokens))
+    )
+
+    # 2. Candidate skill matching
+    profile_skills = profile.technical_skills if profile else []
+    matched_skills = [
+        skill for skill in profile_skills
+        if any(
+            _phrase_matches(skill, target)
+            for target in [title, description, *required_skills]
+        )
+    ]
+
+    skill_score = len(matched_skills) / max(1, len(profile_skills))
+
+    # 3. Preferred role matching
+    preferred_roles = profile.preferred_roles if profile else []
+
+    matched_roles = [
+        role for role in preferred_roles
+        if _phrase_matches(role, title)
+    ]
+
+    role_score = len(matched_roles) / max(1, len(preferred_roles))
+
+    # 4. Experience preference
+    experience_score = 0.0
+
+    if profile and profile.preferred_experience_levels:
+        preferred_levels = {
+            level.lower().replace("-", "_").replace(" ", "_")
+            for level in profile.preferred_experience_levels
+        }
+
+        job_level = (job.experience_level or "unknown").lower()
+
+        aliases = {
+            "entry_level": "entry",
+            "fresher": "entry",
+            "intern": "internship",
+            "mid_level": "mid",
+            "experienced": "senior",
+        }
+
+        preferred_levels = {
+            aliases.get(level, level) for level in preferred_levels
+        }
+
+        if job_level in preferred_levels:
+            experience_score = 1.0
+
+    # 5. Preferred location matching
+    location_score = 0.0
+
+    if profile and profile.preferred_locations:
+        if any(
+            _phrase_matches(location, job_location)
+            for location in profile.preferred_locations
+        ):
+            location_score = 1.0
+
+    # 6. Remote preference
+    remote_score = 0.0
+
+    if profile:
+        preference = (profile.remote_preference or "any").lower()
+        work_mode = (job.work_mode or "unknown").lower()
+
+        if preference == "remote" and work_mode == "remote":
+            remote_score = 1.0
+        elif preference == "hybrid" and work_mode == "hybrid":
+            remote_score = 1.0
+        elif preference == "onsite" and work_mode == "on-site":
+            remote_score = 1.0
+
+    # 7. Final weighted score
+    if profile and not query and not skills:
+        score = (
+            0.30 * skill_score
+            + 0.25 * role_score
+            + 0.20 * experience_score
+            + 0.15 * location_score
+            + 0.10 * remote_score
+        )
+    else:
+        score = (
+            0.35 * query_overlap
+            + 0.15 * title_overlap
+            + 0.25 * skill_score
+            + 0.15 * role_score
+            + 0.10 * experience_score
+        )
+
+    score = round(min(0.99, score), 3)
+
+    # 8. Generate an honest explanation
     reasons = []
-    if skill_hits:
-        reasons.append(f"skills align: {', '.join(skill_hits[:3])}")
-    if profile_overlap > 0.2:
-        reasons.append("your profile overlaps with the role requirements")
-    if title_signal > 0:
-        reasons.append("the title matches your search intent")
-    if job.work_mode == "remote" and profile and profile.remote_preference in {"remote", "any"}:
-        reasons.append("remote preference fits")
-    return round(min(0.99, score), 3), ("Strong match because " + "; ".join(reasons[:2]) + ".") if reasons else "Relevant listing surfaced by semantic and keyword retrieval."
+
+    if matched_skills:
+        reasons.append(
+            f"matching skills: {', '.join(matched_skills[:3])}"
+        )
+
+    if matched_roles:
+        reasons.append("matches your preferred role")
+
+    if experience_score:
+        reasons.append("matches your experience preference")
+
+    if location_score:
+        reasons.append("matches your preferred location")
+
+    if remote_score:
+        reasons.append("matches your work-mode preference")
+
+    if score >= 0.65:
+        prefix = "Strong match"
+    elif score >= 0.35:
+        prefix = "Moderate match"
+    else:
+        prefix = "Potential match"
+
+    if reasons:
+        explanation = f"{prefix} because " + "; ".join(reasons[:3]) + "."
+    else:
+        explanation = "Limited profile overlap; surfaced through job retrieval."
+
+    return score, explanation
 
 
 def _filters(stmt, *, location, work_mode, employment_type, experience_level, company, source, date_posted):
@@ -105,7 +247,7 @@ def search_jobs(db: Session, *, query: str = "", skills: list[str] | None = None
     retrieval_query = " ".join(x for x in [query, " ".join(skills), profile_query if not query and not skills else ""] if x).strip()
     base_stmt = _filters(select(Job).where(Job.active.is_(True)), location=location, work_mode=work_mode, employment_type=employment_type, experience_level=experience_level, company=company, source=source, date_posted=date_posted)
     query_vector = embed_text(retrieval_query) if retrieval_query else []
-    keyword_ids = _keyword_rankings(db, query, base_stmt)
+    keyword_ids = _keyword_rankings(db, retrieval_query, base_stmt)
     semantic_ids = _semantic_rankings(db, query_vector, base_stmt)
     fused = reciprocal_rank_fusion(semantic_ids, keyword_ids)
     candidate_ids = list(fused)
