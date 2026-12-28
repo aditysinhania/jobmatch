@@ -62,7 +62,7 @@ def infer_experience(title: str, description: str) -> str:
 
     # Senior and leadership roles
     if re.search(
-        r"\b(senior|staff|principal|lead|head|director|chief|vp)\b",
+        r"\b(senior|sr|staff|principal|lead|head|director|chief|vp)\b",
         title_text
     ):
         return "senior"

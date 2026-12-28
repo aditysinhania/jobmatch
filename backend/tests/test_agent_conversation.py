@@ -63,7 +63,7 @@ def test_common_model_argument_shapes_are_accepted(db, monkeypatch):
     tools._tool_result(db, "s", "search_jobs", {"query": None, "skills": "python, sql", "location": "",
                                                 "experience_level": "Fresher", "work_mode": "onsite", "limit": 50}, None)
     assert seen["skills"] == ["python", "sql"] and seen["location"] is None
-    assert (seen["experience_level"], seen["work_mode"], seen["page_size"]) == ("entry", "on-site", 5)
+    assert (seen["experience_levels"], seen["work_mode"], seen["page_size"]) == (["entry"], "on-site", 5)
 
 
 def chat(client, headers, message, conversation_id=None):
@@ -79,7 +79,8 @@ def test_follow_up_gets_history_and_can_save_a_shown_job(db, monkeypatch):
     first = chat(client, headers, "find python jobs")
     chat(client, headers, "save the first one", first["conversation_id"])
     system, *rest = requests[2]
-    assert [m["content"] for m in rest] == ["find python jobs", f"See job {job.id}.", "save the first one"]
+    assert [m["content"] for m in rest][::2] == ["find python jobs", "save the first one"]
+    assert f"(#{job.id})" in rest[1]["content"]
     assert f'"id": {job.id}' in system["content"]
     assert db.scalar(select(func.count()).select_from(SavedJob)) == 1
     assert db.scalar(select(func.count()).select_from(ConversationMessage)) == 4
@@ -94,20 +95,24 @@ def test_another_session_cannot_read_a_conversation(db, monkeypatch):
     assert "private words" not in json.dumps(requests[1])
 
 
-def test_model_cannot_save_an_unshown_job_or_invent_links(db, monkeypatch):
+def test_model_cannot_save_an_unshown_job_or_claim_it_did(db, monkeypatch):
     job = add_job(db)
-    requests = script(monkeypatch, ("save_job", json.dumps({"job_id": job.id})),
-                      "Apply at https://fake.example/apply.")
+    requests = script(monkeypatch, ("save_job", json.dumps({"job_id": job.id})), "I saved it for you.")
     answer, jobs, _ = tools.assistant_action(db, "s", "hello", None)
     assert "has not been shown" in requests[1][-1]["content"]
-    assert answer == "Apply at [link removed]." and jobs == []
+    assert answer.startswith("Not saved:") and jobs == []
+    assert db.scalar(select(func.count()).select_from(SavedJob)) == 0
 
 
-def test_listing_links_survive_and_html_is_removed_for_the_model(db, monkeypatch):
-    job = add_job(db)
-    requests = script(monkeypatch, ("search_jobs", '{"query":"python"}'), f"[Apply]({job.application_url}).")
-    answer, _, _ = tools.assistant_action(db, "s", "python", None)
-    assert answer == f"[Apply]({job.application_url})."
+def test_free_text_cannot_carry_invented_links(db, monkeypatch):
+    script(monkeypatch, "Apply at https://fake.example/apply.")
+    assert tools.assistant_action(db, "s", "hello", None)[0] == "Apply at [link removed]."
+
+
+def test_html_is_removed_from_what_the_model_reads(db, monkeypatch):
+    add_job(db)
+    requests = script(monkeypatch, ("search_jobs", '{"query":"python"}'), "ok")
+    tools.assistant_action(db, "s", "python", None)
     assert "FastAPI & SQL" in requests[1][-1]["content"] and "<p>" not in requests[1][-1]["content"]
 
 

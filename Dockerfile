@@ -15,7 +15,6 @@ COPY backend ./backend
 COPY worker ./worker
 COPY evals ./evals
 COPY docs ./docs
-COPY public ./public
 COPY .env.example ./
 COPY docker-entrypoint.sh ./docker-entrypoint.sh
 COPY --from=frontend-build /app/frontend/dist ./frontend/dist

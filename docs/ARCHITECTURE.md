@@ -1,9 +1,26 @@
-# JobMatch Agent architecture
+# Architecture
 
-The React client remains a thin workspace layer over FastAPI. The API creates anonymous session records, exposes the search/profile/saved/assistant surfaces, and persists durable records through SQLAlchemy. The normalized `jobs` table uses a source name plus source job ID as its identity boundary. Production uses PostgreSQL with pgvector; the local preview uses SQLite with the same ORM model and JSON vector fallback for deterministic development.
+```
+Remotive / Arbeitnow -> worker -> PostgreSQL + pgvector <- FastAPI <- React
+                                                             |
+                                                          Groq (tools)
+```
 
-Search is a connected hybrid pipeline. FastEmbed MiniLM creates 384-dimensional query and job vectors. PostgreSQL uses pgvector cosine distance for semantic candidates and `to_tsvector`/`plainto_tsquery` for keyword candidates. The two ranked lists merge with Reciprocal Rank Fusion, then the existing profile-aware reranker adds fit explanations without exposing arbitrary scores as probabilities. SQLite tests use the same pipeline with Python cosine fallback.
+## Ingestion
+Both sources implement `SourceAdapter`. The worker takes an advisory lock and a stored rate limit per source, upserts by `(source_name, source_job_id)`, commits job data, then embeds changed rows. Deactivation safeguards are described in the README.
 
-Remotive and Arbeitnow implement the same `SourceAdapter` contract. Each adapter performs bounded pagination, normalizes records, deduplicates identities, and returns a complete-snapshot flag. The shared ingestion service retries each source independently, stores `IngestionRun` history, refreshes FastEmbed vectors only when content changes, and deactivates stale listings only after a non-empty complete snapshot. `IngestionSchedule` stores the next run and failure state; the worker polls due sources every configured interval and survives process restarts.
+## Retrieval (`retrieval/search.py`)
+- SQL filters define the candidate set.
+- Keyword: stored generated `jobs.search_vector` with a GIN index (migration 0006). SQLite uses `LIKE`.
+- Semantic: cosine similarity with a minimum threshold; exact scan so filters are not lost to HNSW post-filtering.
+- Fusion: Reciprocal Rank Fusion, then profile-aware scoring. If query embedding fails, search is keyword only.
 
-The assistant uses the OpenAI-compatible Groq SDK with a bounded tool registry for hybrid search, profile recommendations, grounded comparison, saved-job listing, and saving a job. The model receives profile context and tool results, not raw unbounded database state. Job text is returned as tool data rather than system instructions. If `GROQ_API_KEY` is absent, the API returns a clear configuration error; it does not substitute a deterministic or fabricated AI response.
+## Assistant (`agent/`)
+The model chooses tools; code decides constraints and wording of facts.
+- `tools.py`: bounded tool registry, argument validation, enforced level and work-mode filters.
+- `render.py`: builds job lists, save confirmations and skill comparisons from database rows.
+- Free-text replies without tools have links removed but are otherwise the model's own.
+- Provider errors return 429, 502 or 504 with a generic message; details stay in logs.
+
+## Frontend
+`App.jsx` owns saved jobs, profile, search and chat state, so all pages stay in step. Markdown is parsed into React elements (`lib/markdown.js`); no HTML from the model or listings is injected.

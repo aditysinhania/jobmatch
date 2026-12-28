@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     groq_api_key: str | None = None
     groq_model: str = "llama-3.1-8b-instant"
     groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_timeout_seconds: float = 20.0
+    groq_max_retries: int = 2
+    # Cosine similarity a job needs to count as a semantic match. Tune with evals/similarity_probe.py.
+    search_min_similarity: float = 0.3
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     embedding_dimensions: int = 384
     embedding_cache_dir: str = ".cache/fastembed"

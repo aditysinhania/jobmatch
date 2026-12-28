@@ -12,7 +12,10 @@ target_metadata = Base.metadata
 
 
 def include_name(name, type_, parent_names):
-    return not (type_ == "table" and name.endswith("_backup"))
+    if type_ == "table":
+        return not name.endswith("_backup")
+    # Managed by migration 0006 only (generated column, not mapped on the model).
+    return name not in {"search_vector", "ix_jobs_search_vector"}
 
 def run_migrations_offline():
     context.configure(url=settings.database_url, target_metadata=target_metadata, literal_binds=True, dialect_opts={"paramstyle": "named"})

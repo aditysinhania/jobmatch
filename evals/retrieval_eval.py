@@ -2,13 +2,7 @@ from __future__ import annotations
 
 from math import log2
 
-QUERIES = [
-    {"query": "Python backend developer with FastAPI", "relevant": ["preview-python-fastapi"]},
-    {"query": "entry-level machine learning engineer", "relevant": ["preview-ml-starter"]},
-    {"query": "React developer internship", "relevant": ["preview-react-product", "preview-design-intern"]},
-    {"query": "remote data analyst", "relevant": ["preview-data-analyst"]},
-    {"query": "Java developer with Spring Boot", "relevant": ["preview-java-spring"]},
-]
+# Metric functions only. A labelled query set over real listings is still to be built.
 
 def precision_at_k(retrieved, relevant, k=5):
     return sum(x in set(relevant) for x in retrieved[:k]) / max(1, k)

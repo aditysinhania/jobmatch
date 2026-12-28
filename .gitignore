@@ -12,3 +12,19 @@ frontend/dist/
 *.log
 .DS_Store
 job_description.txt
+
+# Secrets, database copies and delivery artefacts
+*.env
+!.env.example
+*.pem
+*.key
+*.db
+*.sqlite*
+*.dump
+*.sql.gz
+*.bak
+/*.sql
+backups/
+*.bundle
+*.diff
+*.patch

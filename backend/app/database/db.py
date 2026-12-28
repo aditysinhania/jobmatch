@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import Boolean, DDL, DateTime, event, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 from pgvector.sqlalchemy import Vector
@@ -59,6 +59,14 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
+
+SEARCH_VECTOR_SQL = ("to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(company_name, '') || ' ' || "
+                     "coalesce(location, '') || ' ' || coalesce(required_skills::text, '') || ' ' || coalesce(description, ''))")
+
+# The generated full-text column is deliberately not mapped, so SQLite never has to render it.
+for _statement in (f"ALTER TABLE jobs ADD COLUMN search_vector tsvector GENERATED ALWAYS AS ({SEARCH_VECTOR_SQL}) STORED",
+                   "CREATE INDEX ix_jobs_search_vector ON jobs USING gin (search_vector)"):
+    event.listen(Job.__table__, "after_create", DDL(_statement).execute_if(dialect="postgresql"))
 
 if IS_POSTGRES:
     Index("ix_jobs_embedding_vector_hnsw", Job.embedding_vector, postgresql_using="hnsw", postgresql_ops={"embedding_vector": "vector_cosine_ops"})

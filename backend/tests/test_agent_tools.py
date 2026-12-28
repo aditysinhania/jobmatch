@@ -34,6 +34,6 @@ def test_groq_agent_executes_a_search_tool(monkeypatch):
         monkeypatch.setattr("openai.OpenAI", FakeClient)
         monkeypatch.setattr(tools, "search_jobs", lambda *args, **kwargs: ([(db.scalar(__import__('sqlalchemy').select(Job)), 0.8, "semantic fit")], 1))
         answer, jobs, trace = tools.assistant_action(db, "session-1", "Find Python backend roles", db.scalar(__import__('sqlalchemy').select(CandidateProfile)))
-        assert "grounded" in answer
+        assert "Python Backend Engineer" in answer and f"(#{jobs[0]['id']})" in answer
         assert trace == ["search_jobs"]
         assert jobs[0]["title"] == "Python Backend Engineer"

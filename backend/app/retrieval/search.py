@@ -1,13 +1,28 @@
 from __future__ import annotations
 
+import logging
+import math
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, literal, literal_column, or_, select
+from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Session
 
+from backend.app.core.config import settings
 from backend.app.database.db import IS_POSTGRES, Job, CandidateProfile
 from backend.app.retrieval.embeddings import cosine_similarity, embed_text, embedding_text
+from backend.app.retrieval.levels import profile_levels
 from backend.app.retrieval.rrf import reciprocal_rank_fusion
+
+logger = logging.getLogger(__name__)
+
+# Each ranked list is cut here, so a relevance-sorted query shows at most twice this many jobs.
+CANDIDATE_LIMIT = 300
+SEARCH_VECTOR = literal_column("jobs.search_vector", TSVECTOR)
+# Words that say "I am searching" and nothing about the job.
+FILLER = {"and", "or", "the", "for", "with", "an", "in", "on", "of", "to", "me", "my", "find", "show", "search", "looking",
+          "job", "jobs", "role", "roles", "position", "positions", "opening", "openings", "some", "any", "please", "are", "is"}
 
 
 def tokens(text: str) -> set[str]:
@@ -196,19 +211,25 @@ def _date_key(job: Job) -> tuple[bool, datetime]:
     return True, value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _filters(stmt, *, location, work_mode, employment_type, experience_level, company, source, date_posted):
+def _contains(column, value: str):
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return column.ilike(f"%{escaped}%", escape="\\")
+
+
+def _filters(stmt, *, location=None, work_mode=None, employment_type=None, experience_levels=None, company=None, source=None, date_posted=None):
+    """Hard constraints. Nothing outside them is ever returned."""
     if source:
         stmt = stmt.where(Job.source_name == source)
     if work_mode:
         stmt = stmt.where(Job.work_mode == work_mode)
     if employment_type:
         stmt = stmt.where(Job.employment_type == employment_type)
-    if experience_level:
-        stmt = stmt.where(Job.experience_level == experience_level)
+    if experience_levels:
+        stmt = stmt.where(Job.experience_level.in_(experience_levels))
     if company:
-        stmt = stmt.where(Job.company_name.ilike(f"%{company}%"))
+        stmt = stmt.where(_contains(Job.company_name, company))
     if location:
-        stmt = stmt.where(Job.location.ilike(f"%{location}%"))
+        stmt = stmt.where(_contains(Job.location, location))
     if date_posted:
         days = {"24h": 1, "7d": 7, "30d": 30}.get(date_posted)
         if days:
@@ -216,69 +237,153 @@ def _filters(stmt, *, location, work_mode, employment_type, experience_level, co
     return stmt
 
 
-def _keyword_rankings(db: Session, query: str, base_stmt) -> list[int]:
-    if not query.strip():
+def query_terms(query: str) -> list[str]:
+    words = (word.strip(".-") for word in re.findall(r"[a-z0-9+#.-]+", query.lower()))
+    return list(dict.fromkeys(word for word in words if len(word) > 1 and word not in FILLER))[:20]
+
+
+@dataclass
+class Matcher:
+    """What counts as a match: enough keyword terms, or an embedding that is close enough."""
+    terms: list[str] = field(default_factory=list)
+    min_terms: int = 1
+    vector: list[float] = field(default_factory=list)
+
+    @classmethod
+    def for_query(cls, query: str) -> "Matcher":
+        terms = query_terms(query)
+        # Short queries need every term; longer ones need most of them.
+        needed = len(terms) if len(terms) <= 2 else math.ceil(0.6 * len(terms))
+        return cls(terms, needed, _embed(query) if query.strip() else [])
+
+    @classmethod
+    def for_profile(cls, profile: CandidateProfile) -> "Matcher":
+        phrases = [p.strip().lower() for p in (profile.technical_skills or []) + (profile.preferred_roles or []) if p.strip()]
+        # A profile lists alternatives, so any one of them is a keyword match.
+        return cls(list(dict.fromkeys(phrases))[:30], 1, _embed(" ".join(phrases)) if phrases else [])
+
+    def keyword_clause(self):
+        conditions = [SEARCH_VECTOR.op("@@")(func.phraseto_tsquery("simple", term)) for term in self.terms]
+        matched = sum((case((condition, 1), else_=0) for condition in conditions), literal(0))
+        return and_(or_(*conditions), matched >= self.min_terms), matched, conditions
+
+    def distance(self):
+        return Job.embedding_vector.cosine_distance(self.vector)
+
+
+def _embed(text: str) -> list[float]:
+    try:
+        return embed_text(text)
+    except Exception:
+        logger.exception("query embedding failed; using keyword matching only")
         return []
+
+
+def _rankings(db: Session, matcher: Matcher, base_stmt, limit: int | None) -> tuple[list[int], list[int]]:
+    """Keyword and semantic rankings, best first, each cut at `limit`."""
+    keyword: list[int] = []
+    semantic: list[int] = []
+    max_distance = 1 - settings.search_min_similarity
     if IS_POSTGRES:
-        corpus = func.concat_ws(" ", Job.title, Job.company_name, Job.description, Job.location)
-        vector = func.to_tsvector("simple", corpus)
-        tsquery = func.plainto_tsquery("simple", query)
-        stmt = base_stmt.where(vector.op("@@")(tsquery)).order_by(func.ts_rank_cd(vector, tsquery).desc()).limit(200).with_only_columns(Job.id)
-        rows = db.execute(stmt).scalars().all()
-        return list(rows)
-    q_tokens = tokens(query)
-    jobs = list(db.scalars(base_stmt).all())
-    ranked = []
-    for job in jobs:
+        if matcher.terms:
+            clause, matched, _ = matcher.keyword_clause()
+            any_term = func.phraseto_tsquery("simple", matcher.terms[0])
+            for term in matcher.terms[1:]:
+                any_term = any_term.op("||")(func.phraseto_tsquery("simple", term))
+            stmt = base_stmt.where(clause).order_by(matched.desc(), func.ts_rank_cd(SEARCH_VECTOR, any_term).desc(), Job.id)
+            keyword = list(db.scalars(stmt.with_only_columns(Job.id).limit(limit)))
+        if matcher.vector:
+            # "+ 0" keeps PostgreSQL off the HNSW index: an exact scan honours every filter,
+            # whereas the index returns only about hnsw.ef_search rows before filtering.
+            stmt = base_stmt.where(Job.embedding_vector.is_not(None), matcher.distance() <= max_distance).order_by(matcher.distance() + 0)
+            semantic = list(db.scalars(stmt.with_only_columns(Job.id).limit(limit)))
+        return keyword, semantic
+    scored_terms, scored_vectors = [], []
+    for job in db.scalars(base_stmt):
         corpus = " ".join([job.title, job.company_name, job.description, *(job.required_skills or []), job.location or ""])
-        overlap = len(q_tokens & tokens(corpus))
-        if overlap:
-            ranked.append((job.id, overlap))
-    return [job_id for job_id, _ in sorted(ranked, key=lambda item: (-item[1], item[0]))]
+        hits = sum(whole_word_match(term, corpus) for term in matcher.terms)
+        if matcher.terms and hits >= matcher.min_terms:
+            scored_terms.append((-hits, job.id))
+        if matcher.vector and job.embedding_vector:
+            similarity = cosine_similarity(job.embedding_vector, matcher.vector)
+            if similarity >= settings.search_min_similarity:
+                scored_vectors.append((-similarity, job.id))
+    return ([i for _, i in sorted(scored_terms)][:limit], [i for _, i in sorted(scored_vectors)][:limit])
 
 
-def _semantic_rankings(db: Session, query_vector: list[float], base_stmt) -> list[int]:
-    if not query_vector:
-        return []
-    if IS_POSTGRES:
-        stmt = base_stmt.where(Job.embedding_vector.is_not(None)).order_by(Job.embedding_vector.cosine_distance(query_vector)).limit(200).with_only_columns(Job.id)
-        rows = db.execute(stmt).scalars().all()
-        return list(rows)
-    jobs = list(db.scalars(base_stmt).all())
-    ranked = [(job.id, cosine_similarity(job.embedding_vector, query_vector)) for job in jobs if job.embedding_vector]
-    return [job_id for job_id, _ in sorted(ranked, key=lambda item: (-item[1], item[0]))]
+@dataclass
+class SearchResult:
+    items: list[tuple[Job, float | None, str | None]]
+    total: int
+    # True when more jobs matched than relevance ranking considers.
+    capped: bool = False
+    # Experience levels taken from the profile (not asked for explicitly).
+    profile_levels: list[str] | None = None
 
 
-def search_jobs(db: Session, *, query: str = "", skills: list[str] | None = None, location: str | None = None, work_mode: str | None = None, employment_type: str | None = None, experience_level: str | None = None, company: str | None = None, source: str | None = None, date_posted: str | None = None, sort: str = "relevance", page: int = 1, page_size: int = 12, profile: CandidateProfile | None = None) -> tuple[list[tuple[Job, float, str]], int]:
-    skills = skills or []
-    profile_query = " ".join((profile.technical_skills if profile else []) + (profile.preferred_roles if profile else []))
-    retrieval_query = " ".join(x for x in [query, " ".join(skills), profile_query if not query and not skills else ""] if x).strip()
-    base_stmt = _filters(select(Job).where(Job.active.is_(True)), location=location, work_mode=work_mode, employment_type=employment_type, experience_level=experience_level, company=company, source=source, date_posted=date_posted)
-    query_vector = embed_text(retrieval_query) if retrieval_query else []
-    keyword_ids = _keyword_rankings(db, retrieval_query, base_stmt)
-    semantic_ids = _semantic_rankings(db, query_vector, base_stmt)
-    fused = reciprocal_rank_fusion(semantic_ids, keyword_ids)
-    candidate_ids = list(fused)
-    if not candidate_ids:
-        candidate_ids = list(db.scalars(base_stmt).all())
-        candidate_ids = [job.id for job in candidate_ids]
-    jobs_by_id = {job.id: job for job in db.scalars(select(Job).where(Job.id.in_(candidate_ids))).all()}
-    ranked: list[tuple[Job, float, str]] = []
-    max_rrf = max(fused.values(), default=1.0)
-    for job_id in candidate_ids:
-        job = jobs_by_id.get(job_id)
-        if not job:
-            continue
-        lexical_score, explanation = score_job(job, query, skills, profile)
-        rrf_score = fused.get(job_id, 0.0) / max_rrf
-        final_score = round(min(0.99, 0.62 * rrf_score + 0.38 * lexical_score), 3) if fused else lexical_score
-        if fused and semantic_ids and job_id in semantic_ids and job_id not in keyword_ids:
-            explanation = explanation.replace("Relevant listing surfaced by semantic and keyword retrieval.", "Semantic similarity surfaced this role for the intent in your query.")
-        ranked.append((job, final_score, explanation))
+def _latest(db: Session, stmt, page: int, page_size: int) -> tuple[list[Job], int]:
+    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
+    ordered = stmt.order_by(Job.publication_date.is_(None), Job.publication_date.desc(), Job.id.desc())
+    return list(db.scalars(ordered.offset((page - 1) * page_size).limit(page_size))), total
+
+
+def search(db: Session, *, query: str = "", skills: list[str] | None = None, location: str | None = None, work_mode: str | None = None, employment_type: str | None = None, experience_level: str | None = None, experience_levels: list[str] | None = None, company: str | None = None, source: str | None = None, date_posted: str | None = None, sort: str = "relevance", page: int = 1, page_size: int = 12, profile: CandidateProfile | None = None) -> SearchResult:
+    """Search active jobs.
+
+    relevance    jobs matching the query, best first (without a query: newest first)
+    latest       every job matching the query and filters, newest first
+    recommended  jobs matching the profile, at experience levels that suit it
+    """
+    text = " ".join([query, *(skills or [])]).replace("\x00", "").strip()
+    levels = experience_levels or ([experience_level] if experience_level else None)
+    derived = None
+    if sort == "recommended" and not levels:
+        derived = levels = profile_levels(profile)
+    base_stmt = _filters(select(Job).where(Job.active.is_(True)), location=location, work_mode=work_mode, employment_type=employment_type, experience_levels=levels, company=company, source=source, date_posted=date_posted)
+
+    matcher = None
+    if text:
+        matcher = Matcher.for_query(text)
+    elif sort == "recommended" and profile:
+        matcher = Matcher.for_profile(profile)
+    if matcher and not matcher.terms and not matcher.vector:
+        # Only filler words ("show me jobs") browses; an empty profile has nothing to recommend from.
+        matcher = None
+
+    def score(job: Job) -> tuple[float | None, str | None]:
+        return score_job(job, query, skills, profile) if matcher else (None, None)
+
+    if matcher is None:
+        jobs, total = _latest(db, base_stmt, page, page_size)
+        return SearchResult([(job, None, None) for job in jobs], total, profile_levels=derived)
+
     if sort == "latest":
-        ranked.sort(key=lambda item: (_date_key(item[0]), item[0].id), reverse=True)
-    else:
-        ranked.sort(key=lambda item: (item[1], _date_key(item[0]), item[0].id), reverse=True)
-    total = len(ranked)
+        clauses = []
+        if IS_POSTGRES:
+            if matcher.terms:
+                clauses.append(matcher.keyword_clause()[0])
+            if matcher.vector:
+                clauses.append(matcher.distance() <= 1 - settings.search_min_similarity)
+            stmt = base_stmt.where(or_(*clauses))
+        else:
+            ids = set().union(*_rankings(db, matcher, base_stmt, None))
+            stmt = base_stmt.where(Job.id.in_(ids))
+        jobs, total = _latest(db, stmt, page, page_size)
+        return SearchResult([(job, *score(job)) for job in jobs], total, profile_levels=derived)
+
+    keyword_ids, semantic_ids = _rankings(db, matcher, base_stmt, CANDIDATE_LIMIT)
+    fused = reciprocal_rank_fusion(semantic_ids, keyword_ids)
+    top = max(fused.values(), default=1.0)
+    ranked = []
+    for job in db.scalars(select(Job).where(Job.id.in_(list(fused)))):
+        lexical, explanation = score_job(job, query, skills, profile)
+        ranked.append((job, round(min(0.99, 0.62 * fused[job.id] / top + 0.38 * lexical), 3), explanation))
+    ranked.sort(key=lambda item: (item[1], _date_key(item[0]), item[0].id), reverse=True)
     start = (page - 1) * page_size
-    return ranked[start:start + page_size], total
+    capped = CANDIDATE_LIMIT in (len(keyword_ids), len(semantic_ids))
+    return SearchResult(ranked[start:start + page_size], len(ranked), capped, derived)
+
+
+def search_jobs(db: Session, **kwargs) -> tuple[list[tuple[Job, float | None, str | None]], int]:
+    result = search(db, **kwargs)
+    return result.items, result.total

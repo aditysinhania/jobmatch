@@ -16,10 +16,21 @@ function ensureSession() {
   return creating
 }
 
+// FastAPI returns a string, or a list of field errors for invalid input.
+function errorMessage(detail, status) {
+  if (Array.isArray(detail)) return detail.map(e => `${(e.loc || []).slice(1).join(' ')}: ${e.msg}`).join('; ')
+  return detail || `Something went wrong (${status})`
+}
+
 async function request(path, options = {}, retried = false) {
   const session = await ensureSession()
   const headers = { 'Content-Type': 'application/json', 'X-Session-Id': session, ...(options.headers || {}) }
-  const res = await fetch(path, { ...options, headers })
+  let res
+  try {
+    res = await fetch(path, { ...options, headers })
+  } catch {
+    throw new Error('Cannot reach the server. Check your connection and try again.')
+  }
   if (res.status === 401 && !retried) {
     // Expired or unknown session: start a new one and retry once.
     if (localStorage.getItem(SESSION_KEY) === session) localStorage.removeItem(SESSION_KEY)
@@ -27,22 +38,27 @@ async function request(path, options = {}, retried = false) {
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw new Error(body.detail || 'Something went wrong')
+    throw new Error(errorMessage(body.detail, res.status))
   }
   return res.status === 204 ? null : res.json()
 }
 
+const query = params => new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')).toString()
+
 export const api = {
   bootstrap: ensureSession,
-  jobs: (params = {}) => request(`/api/jobs?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== ''))}`),
-  search: (body) => request('/api/jobs/search', { method: 'POST', body: JSON.stringify(body) }),
-  job: (id) => request(`/api/jobs/${id}`),
+  jobs: (params = {}) => request(`/api/jobs?${query(params)}`),
+  facets: () => request('/api/jobs/facets'),
+  dashboard: () => request('/api/dashboard'),
+  sources: () => request('/api/sources'),
   profile: () => request('/api/profile'),
-  save: (id) => request(`/api/saved-jobs/${id}`, { method: 'POST' }),
-  unsave: (id) => request(`/api/saved-jobs/${id}`, { method: 'DELETE' }),
+  updateProfile: body => request('/api/profile', { method: 'PUT', body: JSON.stringify(body) }),
+  parseResume: resume_text => request('/api/profile/resume', { method: 'POST', body: JSON.stringify({ resume_text }) }),
   saved: () => request('/api/saved-jobs'),
+  save: id => request(`/api/saved-jobs/${id}`, { method: 'POST' }),
+  unsave: id => request(`/api/saved-jobs/${id}`, { method: 'DELETE' }),
   chat: (message, conversation_id) => request('/api/agent/chat', { method: 'POST', body: JSON.stringify({ message, conversation_id }) }),
   history: () => request('/api/agent/history'),
-  updateProfile: (body) => request('/api/profile', { method: 'PUT', body: JSON.stringify(body) }),
-  parseResume: (resume_text) => request('/api/profile/resume', { method: 'POST', body: JSON.stringify({ resume_text }) }),
+  conversation: id => request(`/api/agent/conversations/${id}`),
+  clearHistory: () => request('/api/agent/history', { method: 'DELETE' }),
 }
