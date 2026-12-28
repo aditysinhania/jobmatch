@@ -85,5 +85,15 @@ def test_database_created_by_old_startup_code_can_upgrade(scratch):
     alembic(url, "upgrade", "head")
 
 
+def test_existing_sessions_get_a_grace_period(scratch):
+    engine, url = scratch
+    alembic(url, "upgrade", "0004_remove_demo_jobs")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO sessions (session_id, expires_at, created_at, last_seen_at) "
+                                "VALUES ('old', now() - interval '30 days', now(), now())"))
+    alembic(url, "upgrade", "head")
+    assert scalar(engine, "SELECT expires_at > now() + interval '1 day' FROM sessions")
+
+
 def test_offline_sql_can_be_generated(scratch):
     alembic(scratch[1], "upgrade", "head", "--sql")

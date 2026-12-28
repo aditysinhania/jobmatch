@@ -5,6 +5,7 @@ No test touches the network or downloads a model.
 import os
 import tempfile
 
+os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault("DATABASE_URL", f"sqlite:///{tempfile.mkdtemp()}/jobmatch_test.db")
 
 import pytest

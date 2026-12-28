@@ -82,6 +82,10 @@ class ChatResponse(BaseModel):
     tool_trace: list[str] = []
 
 
+class ResumeIn(BaseModel):
+    resume_text: str = Field("", max_length=50_000)
+
+
 class ResumeOut(BaseModel):
     extracted: ProfileIn
     review_required: bool = True

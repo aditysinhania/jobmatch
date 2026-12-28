@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: jobmatch
       POSTGRES_USER: jobmatch
-      POSTGRES_PASSWORD: change-me
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -19,8 +19,11 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql+psycopg://jobmatch:change-me@db:5432/jobmatch
+      DATABASE_URL: postgresql+psycopg://jobmatch:${POSTGRES_PASSWORD:-change-me}@db:5432/jobmatch
+      ENVIRONMENT: ${ENVIRONMENT:-development}
       SECRET_KEY: ${SECRET_KEY:-replace-me}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-*}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-replace-me}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
@@ -47,8 +50,11 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql+psycopg://jobmatch:change-me@db:5432/jobmatch
+      DATABASE_URL: postgresql+psycopg://jobmatch:${POSTGRES_PASSWORD:-change-me}@db:5432/jobmatch
       ADMIN_TOKEN: ${ADMIN_TOKEN:-replace-me}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      SECRET_KEY: ${SECRET_KEY:-replace-me}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-*}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
       INGESTION_INTERVAL_HOURS: ${INGESTION_INTERVAL_HOURS:-6}

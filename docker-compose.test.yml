@@ -22,6 +22,8 @@ services:
       DATABASE_URL: postgresql+psycopg://jobmatch:test-only@db:5432/jobmatch_test
       PGVECTOR_TEST_DATABASE_URL: postgresql+psycopg://jobmatch:test-only@db:5432/jobmatch_test
       PYTHONDONTWRITEBYTECODE: "1"
+      ENVIRONMENT: test
+      SESSION_TTL_HOURS: "168"
     command: sh -c "pip install -q -r requirements-dev.txt && alembic -c backend/alembic.ini upgrade head && pytest -q -p no:cacheprovider"
     depends_on:
       db:

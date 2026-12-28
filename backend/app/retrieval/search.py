@@ -188,6 +188,14 @@ def score_job(
     return score, explanation
 
 
+def _date_key(job: Job) -> tuple[bool, datetime]:
+    """Sort key for reverse order: newest first, undated last. Tolerates naive datetimes."""
+    value = job.publication_date
+    if value is None:
+        return False, datetime.min.replace(tzinfo=timezone.utc)
+    return True, value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 def _filters(stmt, *, location, work_mode, employment_type, experience_level, company, source, date_posted):
     if source:
         stmt = stmt.where(Job.source_name == source)
@@ -268,9 +276,9 @@ def search_jobs(db: Session, *, query: str = "", skills: list[str] | None = None
             explanation = explanation.replace("Relevant listing surfaced by semantic and keyword retrieval.", "Semantic similarity surfaced this role for the intent in your query.")
         ranked.append((job, final_score, explanation))
     if sort == "latest":
-        ranked.sort(key=lambda item: item[0].publication_date or datetime.min, reverse=True)
+        ranked.sort(key=lambda item: (_date_key(item[0]), item[0].id), reverse=True)
     else:
-        ranked.sort(key=lambda item: (item[1], item[0].publication_date or datetime.min), reverse=True)
+        ranked.sort(key=lambda item: (item[1], _date_key(item[0]), item[0].id), reverse=True)
     total = len(ranked)
     start = (page - 1) * page_size
     return ranked[start:start + page_size], total
