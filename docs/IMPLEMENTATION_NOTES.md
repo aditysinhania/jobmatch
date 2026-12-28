@@ -6,7 +6,9 @@
 - 0c: server-side search and filters (0006), grounded assistant replies, computed dashboard, editable preferences, safe Markdown, frontend split into pages.
 
 ## Known limitations
-- `SEARCH_MIN_SIMILARITY` is uncalibrated and there is no labelled relevance set.
+- Similarity thresholds are uncalibrated and there is no labelled relevance set.
+- A semantic match below the strong threshold needs shared words, so paraphrases and typos can be missed.
+- The displayed signal is relative to the best result of that search.
 - Experience level is inferred from English titles; unclassified listings show as "level not stated".
 - Skill extraction is keyword based.
 - Full-text search treats punctuated skills such as C++ and C# coarsely.

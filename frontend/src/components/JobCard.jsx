@@ -1,6 +1,5 @@
-import { useMemo } from 'react'
 import { ArrowUpRight, Bookmark, BriefcaseBusiness, Clock3, MapPin, Zap } from 'lucide-react'
-import { levelLabel, plainText, words } from '../lib/format'
+import { levelLabel, words } from '../lib/format'
 
 function Score({ score }) {
   const value = Math.round(score * 100)
@@ -9,7 +8,7 @@ function Score({ score }) {
 
 export default function JobCard({ job, onSave, savedIds, compact = false }) {
   const saved = savedIds.has(job.id)
-  const description = useMemo(() => compact ? '' : plainText(job.description), [job.description, compact])
+  const description = job.description || ''
   return <article className={`job-card ${compact ? 'job-card-compact' : ''}`}>
     <div className="job-card-top">
       <div className="company-mark" aria-hidden="true">{job.company_name?.slice(0, 1) || 'J'}</div>

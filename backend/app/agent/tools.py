@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 import json
 import logging
 import re
@@ -13,6 +12,7 @@ from backend.app.agent.arguments import parse_arguments
 from backend.app.agent.render import claims_a_save, is_skill_question, render
 from backend.app.core.config import settings
 from backend.app.database.db import CandidateProfile, Job, SavedJob
+from backend.app.services.text import to_plain_text
 from backend.app.retrieval.levels import profile_levels, requested_levels
 from backend.app.retrieval.search import search_jobs
 
@@ -20,17 +20,12 @@ from backend.app.retrieval.search import search_jobs
 logger = logging.getLogger(__name__)
 
 
-def _plain_text(value: str) -> str:
-    """Listing descriptions are HTML; give the model readable text."""
-    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", value or "")).split())
-
-
 class GroqNotConfigured(RuntimeError):
     pass
 
 
 def serialize_job(job: Job, score: float | None = None, explanation: str | None = None) -> dict:
-    return {"id": job.id, "source_name": job.source_name, "source_job_id": job.source_job_id, "title": job.title, "company_name": job.company_name, "description": job.description, "required_skills": job.required_skills or [], "preferred_skills": job.preferred_skills or [], "location": job.location, "work_mode": job.work_mode, "employment_type": job.employment_type, "experience_level": job.experience_level, "salary_range": job.salary_range, "application_url": job.application_url, "company_website": job.company_website, "publication_date": job.publication_date, "active": job.active, "relevance_score": score, "match_explanation": explanation}
+    return {"id": job.id, "source_name": job.source_name, "source_job_id": job.source_job_id, "title": job.title, "company_name": job.company_name, "description": to_plain_text(job.description), "required_skills": job.required_skills or [], "preferred_skills": job.preferred_skills or [], "location": job.location, "work_mode": job.work_mode, "employment_type": job.employment_type, "experience_level": job.experience_level, "salary_range": job.salary_range, "application_url": job.application_url, "company_website": job.company_website, "publication_date": job.publication_date, "active": job.active, "relevance_score": score, "match_explanation": explanation}
 
 
 TOOLS: list[Any] = [
@@ -53,7 +48,7 @@ def serialize_job_for_llm(
         "id": data["id"],
         "title": data["title"],
         "company_name": data["company_name"],
-        "description": _plain_text(data["description"])[:500],
+        "description": data["description"][:500],
         "active": data["active"],
         "required_skills": data["required_skills"],
         "location": data["location"],

@@ -36,12 +36,13 @@ Run `python -m worker.main` in a second terminal to ingest.
 `GET /api/jobs` (or `POST /api/jobs/search`) takes `query`, `location`, `work_mode`, `experience_level`, `employment_type`, `company`, `source`, `date_posted`, `sort` (`relevance`, `latest`, `recommended`), `page` and `page_size`.
 
 - Filters are applied in SQL to every result.
-- One or two query words must all match. Longer queries need 60% of them. A semantically similar listing (cosine similarity at or above `SEARCH_MIN_SIMILARITY`) also counts.
+- One or two query words must all match. Longer queries need 60% of them. A semantically similar listing also counts if its cosine similarity is at least `SEARCH_MIN_SIMILARITY` and it contains enough of the query's words (rare words weigh more; common spellings such as ML and machine learning are equivalent), or if its similarity is at least `SEARCH_STRONG_SIMILARITY`.
+- So a query whose words appear in no listing, including a misspelt one, returns only very close matches, and normally nothing.
 - If nothing matches, the result is empty.
 - `relevance` ranks the best 300 keyword and 300 semantic candidates. `latest` orders all matches by publication date, undated last.
 - The displayed "signal" is a ranking score, not a probability.
 
-The default threshold of 0.3 has not been calibrated. To see real scores for your data:
+The thresholds have not been calibrated against labelled data. To see scores and keep/drop decisions for your data:
 
 ```bash
 docker compose exec api python -m evals.similarity_probe "python backend intern" "pastry chef"

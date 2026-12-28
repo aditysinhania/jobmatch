@@ -5,7 +5,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import and_, case, func, literal, literal_column, or_, select
+from sqlalchemy import and_, case, false, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,33 @@ SEARCH_VECTOR = literal_column("jobs.search_vector", TSVECTOR)
 # Words that say "I am searching" and nothing about the job.
 FILLER = {"and", "or", "the", "for", "with", "an", "in", "on", "of", "to", "me", "my", "find", "show", "search", "looking",
           "job", "jobs", "role", "roles", "position", "positions", "opening", "openings", "some", "any", "please", "are", "is"}
+
+
+# A semantic match needs this share of the query's (rarity-weighted) words, unless it is very close.
+MIN_EVIDENCE = 0.4
+# Level words are handled by filters and say nothing about the kind of work.
+LEVEL_WORDS = {"intern", "interns", "internship", "internships", "entry", "level", "junior", "senior", "fresher", "freshers", "graduate"}
+# Spellings that count as the same word.
+VARIANTS = (
+    ("ml", "machine learning"), ("ai", "artificial intelligence"), ("frontend", "front-end", "front end"),
+    ("backend", "back-end", "back end"), ("fullstack", "full-stack", "full stack"), ("js", "javascript"),
+    ("ts", "typescript"), ("postgres", "postgresql"), ("k8s", "kubernetes"), ("developer", "engineer", "entwickler"),
+)
+
+
+def concepts(query: str) -> list[tuple[str, ...]]:
+    """The query's meaningful words, each with its accepted spellings."""
+    rest = " ".join(query.lower().split())
+    found = []
+    for group in VARIANTS:
+        for spelling in group:
+            if whole_word_match(spelling, rest):
+                found.append(group)
+                for other in group:
+                    rest = re.sub(rf"(?<![a-z0-9]){re.escape(other)}(?![a-z0-9])", " ", rest)
+                break
+    found += [(term,) for term in query_terms(rest) if term not in LEVEL_WORDS]
+    return found
 
 
 def tokens(text: str) -> set[str]:
@@ -248,13 +275,16 @@ class Matcher:
     terms: list[str] = field(default_factory=list)
     min_terms: int = 1
     vector: list[float] = field(default_factory=list)
+    # Set for typed queries only: semantic matches then need word evidence (see `semantic_clause`).
+    evidence: list[tuple[str, ...]] | None = None
+    weights: list[float] = field(default_factory=list)
 
     @classmethod
     def for_query(cls, query: str) -> "Matcher":
         terms = query_terms(query)
         # Short queries need every term; longer ones need most of them.
         needed = len(terms) if len(terms) <= 2 else math.ceil(0.6 * len(terms))
-        return cls(terms, needed, _embed(query) if query.strip() else [])
+        return cls(terms, needed, _embed(query) if query.strip() else [], concepts(query))
 
     @classmethod
     def for_profile(cls, profile: CandidateProfile) -> "Matcher":
@@ -270,6 +300,45 @@ class Matcher:
     def distance(self):
         return Job.embedding_vector.cosine_distance(self.vector)
 
+    def weigh(self, db: Session) -> None:
+        """Weight each concept by rarity across active jobs, so a shared common word counts for little."""
+        if not self.vector or self.evidence is None:
+            return
+        if IS_POSTGRES:
+            columns = [func.count()] + [func.count().filter(_concept_clause(c)) for c in self.evidence]
+            total, *found = db.execute(select(*columns).select_from(Job).where(Job.active.is_(True))).one()
+        else:
+            texts = [_corpus(job) for job in db.scalars(select(Job).where(Job.active.is_(True)))]
+            total, found = len(texts), [sum(_has(c, text) for text in texts) for c in self.evidence]
+        self.weights = [math.log((total + 1) / (count + 1)) + 0.1 for count in found]
+
+    def semantic_clause(self):
+        floor = self.distance() <= 1 - settings.search_min_similarity
+        if not self.weights:
+            return floor
+        covered = sum((case((_concept_clause(c), w), else_=0.0) for c, w in zip(self.evidence, self.weights)), literal(0.0))
+        return and_(floor, or_(self.distance() <= 1 - settings.search_strong_similarity, covered >= MIN_EVIDENCE * sum(self.weights)))
+
+    def semantic_match(self, similarity: float, text: str) -> bool:
+        if similarity < settings.search_min_similarity:
+            return False
+        if not self.weights or similarity >= settings.search_strong_similarity:
+            return True
+        covered = sum(w for c, w in zip(self.evidence, self.weights) if _has(c, text))
+        return covered >= MIN_EVIDENCE * sum(self.weights)
+
+
+def _concept_clause(spellings: tuple[str, ...]):
+    return or_(*(SEARCH_VECTOR.op("@@")(func.phraseto_tsquery("simple", spelling)) for spelling in spellings))
+
+
+def _has(spellings: tuple[str, ...], text: str) -> bool:
+    return any(whole_word_match(spelling, text) for spelling in spellings)
+
+
+def _corpus(job: Job) -> str:
+    return " ".join([job.title, job.company_name, job.description, *(job.required_skills or []), job.location or ""])
+
 
 def _embed(text: str) -> list[float]:
     try:
@@ -283,7 +352,6 @@ def _rankings(db: Session, matcher: Matcher, base_stmt, limit: int | None) -> tu
     """Keyword and semantic rankings, best first, each cut at `limit`."""
     keyword: list[int] = []
     semantic: list[int] = []
-    max_distance = 1 - settings.search_min_similarity
     if IS_POSTGRES:
         if matcher.terms:
             clause, matched, _ = matcher.keyword_clause()
@@ -295,18 +363,18 @@ def _rankings(db: Session, matcher: Matcher, base_stmt, limit: int | None) -> tu
         if matcher.vector:
             # "+ 0" keeps PostgreSQL off the HNSW index: an exact scan honours every filter,
             # whereas the index returns only about hnsw.ef_search rows before filtering.
-            stmt = base_stmt.where(Job.embedding_vector.is_not(None), matcher.distance() <= max_distance).order_by(matcher.distance() + 0)
+            stmt = base_stmt.where(Job.embedding_vector.is_not(None), matcher.semantic_clause()).order_by(matcher.distance() + 0)
             semantic = list(db.scalars(stmt.with_only_columns(Job.id).limit(limit)))
         return keyword, semantic
     scored_terms, scored_vectors = [], []
     for job in db.scalars(base_stmt):
-        corpus = " ".join([job.title, job.company_name, job.description, *(job.required_skills or []), job.location or ""])
+        corpus = _corpus(job)
         hits = sum(whole_word_match(term, corpus) for term in matcher.terms)
         if matcher.terms and hits >= matcher.min_terms:
             scored_terms.append((-hits, job.id))
         if matcher.vector and job.embedding_vector:
             similarity = cosine_similarity(job.embedding_vector, matcher.vector)
-            if similarity >= settings.search_min_similarity:
+            if matcher.semantic_match(similarity, corpus):
                 scored_vectors.append((-similarity, job.id))
     return ([i for _, i in sorted(scored_terms)][:limit], [i for _, i in sorted(scored_vectors)][:limit])
 
@@ -350,6 +418,9 @@ def search(db: Session, *, query: str = "", skills: list[str] | None = None, loc
         # Only filler words ("show me jobs") browses; an empty profile has nothing to recommend from.
         matcher = None
 
+    if matcher:
+        matcher.weigh(db)
+
     def score(job: Job) -> tuple[float | None, str | None]:
         return score_job(job, query, skills, profile) if matcher else (None, None)
 
@@ -363,8 +434,8 @@ def search(db: Session, *, query: str = "", skills: list[str] | None = None, loc
             if matcher.terms:
                 clauses.append(matcher.keyword_clause()[0])
             if matcher.vector:
-                clauses.append(matcher.distance() <= 1 - settings.search_min_similarity)
-            stmt = base_stmt.where(or_(*clauses))
+                clauses.append(matcher.semantic_clause())
+            stmt = base_stmt.where(or_(false(), *clauses))
         else:
             ids = set().union(*_rankings(db, matcher, base_stmt, None))
             stmt = base_stmt.where(Job.id.in_(ids))

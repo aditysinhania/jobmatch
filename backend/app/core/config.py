@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     groq_max_retries: int = 2
     # Cosine similarity a job needs to count as a semantic match. Tune with evals/similarity_probe.py.
     search_min_similarity: float = 0.3
+    # Above this, a semantic match needs no shared words.
+    search_strong_similarity: float = 0.6
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     embedding_dimensions: int = 384
     embedding_cache_dir: str = ".cache/fastembed"

@@ -26,11 +26,5 @@ export function timeAgo(value, now = Date.now()) {
   return `${Math.round(minutes / 1440)}d ago`
 }
 
-// Listing descriptions are HTML. DOMParser never runs scripts or loads resources.
-export function plainText(html) {
-  const spaced = (html || '').replace(/<(br|\/p|\/li|\/div|\/h\d)[^>]*>/gi, '$& ')
-  return new DOMParser().parseFromString(spaced, 'text/html').body.textContent.replace(/\s+/g, ' ').trim()
-}
-
 export const levelLabel = level => ({ internship: 'Internship', entry: 'Entry level', senior: 'Senior' }[level] || 'Level not stated')
 export const words = value => (value || 'unknown').replaceAll('_', ' ')
