@@ -15,7 +15,7 @@ from sqlalchemy import select
 from backend.app.core.config import settings
 from backend.app.database.db import IngestionSchedule, SessionLocal, init_db, utcnow
 from backend.app.ingestion.service import ingest_source
-from backend.app.ingestion.sources import ADAPTERS
+from backend.app.ingestion.registry import ADAPTERS
 
 logger = logging.getLogger(__name__)
 

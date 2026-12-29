@@ -16,6 +16,15 @@ from backend.app.database import db as database
 from backend.app.ingestion import service
 
 
+from backend.app.core.config import settings
+
+
+@pytest.fixture(autouse=True)
+def absences_need_no_waiting(monkeypatch):
+    # Tests run snapshots back to back; the waiting period has its own test.
+    monkeypatch.setattr(settings, "ingestion_min_absence_hours", 0)
+
+
 def fake_vectors(texts):
     return [[0.1] * 384 for _ in texts]
 

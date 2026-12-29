@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import Boolean, DDL, DateTime, event, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import Boolean, DDL, DateTime, event, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 from pgvector.sqlalchemy import Vector
@@ -56,6 +56,8 @@ class Job(Base):
     inferred_fields: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     missed_snapshots: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # First counted absence of the current streak.
+    missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -150,6 +152,90 @@ class IngestionRun(Base):
     embedding_failed_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     rejection_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Data quality metrics. Null for runs made before migration 0007.
+    valid_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duplicate_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    unique_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    proposed_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_failure_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The fetch reached the source's end in one pass: only such runs may count absences.
+    snapshot_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # The fetch stopped on an error that a later run can continue from.
+    resumable: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    resumed_from_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    replay_of_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class RawPayload(Base):
+    """One distinct response body, gzip-compressed. `body` is cleared after the retention period."""
+    __tablename__ = "raw_payloads"
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    body: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    byte_size: Mapped[int] = mapped_column(Integer)
+    last_referenced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+
+
+class RawPage(Base):
+    __tablename__ = "raw_pages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("ingestion_runs.id", ondelete="CASCADE"), index=True)
+    source_name: Mapped[str] = mapped_column(String(50), index=True)
+    page_number: Mapped[int] = mapped_column(Integer)
+    url: Mapped[str] = mapped_column(Text)
+    http_status: Mapped[int] = mapped_column(Integer)
+    checksum: Mapped[str] = mapped_column(String(64))
+    item_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    next_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class QuarantinedRecord(Base):
+    __tablename__ = "quarantined_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("ingestion_runs.id", ondelete="CASCADE"), index=True)
+    source_name: Mapped[str] = mapped_column(String(50))
+    source_job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str] = mapped_column(String(200))
+    record: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class JobVersion(Base):
+    __tablename__ = "job_versions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    change: Mapped[str] = mapped_column(String(20))
+    content_hash: Mapped[str] = mapped_column(String(64))
+    changed_fields: Mapped[list] = mapped_column(JSON, default=list)
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class ReconciliationBatch(Base):
+    """Listings that left a source's feed. status: pending, applied, rejected, superseded, reverted."""
+    __tablename__ = "reconciliation_batches"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer)
+    source_name: Mapped[str] = mapped_column(String(50), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    automatic: Mapped[bool] = mapped_column(Boolean, default=False)
+    job_count: Mapped[int] = mapped_column(Integer)
+    active_before: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ReconciliationItem(Base):
+    __tablename__ = "reconciliation_items"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("reconciliation_batches.id", ondelete="CASCADE"), index=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    missed_snapshots: Mapped[int] = mapped_column(Integer)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    deactivated: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class SourceRateLimit(Base):

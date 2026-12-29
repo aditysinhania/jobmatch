@@ -7,7 +7,11 @@ Remotive / Arbeitnow -> worker -> PostgreSQL + pgvector <- FastAPI <- React
 ```
 
 ## Ingestion
-Both sources implement `SourceAdapter`. The worker takes an advisory lock and a stored rate limit per source, upserts by `(source_name, source_job_id)`, commits job data, then embeds changed rows. Deactivation safeguards are described in the README.
+```
+fetch -> raw_pages (committed per page) -> validate -> upsert + versions + quarantine -> reconcile -> embed
+                 ^ resume / replay                                        one transaction
+```
+Every source implements `SourceAdapter.parse`, used both for live pagination and for replay, so the two cannot drift. Each company board is its own source (`lever:acme`); boards of one provider share a request budget. `reconcile.py` owns retiring listings; its batches and items are the audit trail.
 
 ## Retrieval (`retrieval/search.py`)
 - SQL filters define the candidate set.

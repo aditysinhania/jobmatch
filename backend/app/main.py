@@ -19,7 +19,7 @@ from backend.app.api.deps import as_utc, current_session, session_id as session_
 from backend.app.core.config import settings
 from backend.app.database.db import CandidateProfile, Conversation, ConversationMessage, Job, SavedJob, UserSession, get_db, init_db
 from backend.app.ingestion.service import request_run
-from backend.app.ingestion.sources import ADAPTERS
+from backend.app.ingestion.registry import ADAPTERS
 from backend.app.retrieval.search import search
 from backend.app.services.dashboard import dashboard, source_health
 from backend.app.services.resume import merge_resume

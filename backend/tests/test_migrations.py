@@ -97,3 +97,19 @@ def test_existing_sessions_get_a_grace_period(scratch):
 
 def test_offline_sql_can_be_generated(scratch):
     alembic(scratch[1], "upgrade", "head", "--sql")
+
+
+def test_ingestion_audit_migration_keeps_data_and_reverses(scratch):
+    engine, url = scratch
+    alembic(url, "upgrade", "0006_search_vector")
+    with engine.begin() as connection:
+        job = insert_job(connection, "arbeitnow", "a", "https://example.com/a")
+        connection.execute(text("INSERT INTO saved_jobs (session_id, job_id, saved_at) VALUES ('s', :j, now())"), {"j": job})
+        connection.execute(text("INSERT INTO ingestion_runs (source_name, status, started_at) VALUES ('arbeitnow', 'completed', now())"))
+    alembic(url, "upgrade", "head")
+    alembic(url, "check")
+    assert scalar(engine, "SELECT count(*) FROM saved_jobs") == 1
+    assert scalar(engine, "SELECT snapshot_verified FROM ingestion_runs") is False
+    alembic(url, "downgrade", "0006_search_vector")
+    assert scalar(engine, "SELECT count(*) FROM jobs") == 1
+    alembic(url, "upgrade", "head")

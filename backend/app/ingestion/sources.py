@@ -6,11 +6,13 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable
 
 import httpx
 
 from backend.app.core.config import settings
+from backend.app.ingestion.capture import current
 from backend.app.ingestion.ratelimit import RateLimit, RateLimited
 
 
@@ -98,6 +100,10 @@ class FetchResult:
     error: str | None = None
     # Set when our own request budget stopped the fetch.
     retry_at: datetime | None = None
+    # Stopped by a request error, so a later run may continue from the stored pages.
+    resumable: bool = False
+    # Includes pages kept from an earlier run: not a single observation of the source.
+    resumed: bool = False
 
 
 Throttle = Callable[[], Awaitable[None]]
@@ -107,27 +113,56 @@ async def _no_throttle() -> None:
     return None
 
 
-async def _get_json(client: httpx.AsyncClient, url: str, throttle: Throttle, attempts: int) -> Any:
-    """GET with per-request retries. Every attempt consumes the source's request budget."""
+def retry_after(header: str) -> float | None:
+    """Seconds asked for by a Retry-After header (a number or an HTTP date)."""
+    if header.strip().isdigit():
+        return int(header)
+    try:
+        return max(0.0, (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+async def _get(client: httpx.AsyncClient, url: str, throttle: Throttle, attempts: int) -> tuple[httpx.Response, Any]:
+    """GET JSON with per-request retries. Every attempt consumes the source's request budget."""
+    capture = current.get()
     for attempt in range(attempts):
         await throttle()
+        if capture:
+            capture.requests += 1
         try:
             response = await client.get(url)
             response.raise_for_status()
-            return response.json()
+            try:
+                return response, response.json()
+            except ValueError:
+                if capture:  # keep the unreadable body as evidence
+                    capture.page(url, response.status_code, response.content)
+                raise
         except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
+            if capture:
+                capture.failures += 1
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
             retryable = status is None or status == 429 or status >= 500
             delay = settings.ingestion_retry_backoff_seconds * (2 ** attempt)
-            header = exc.response.headers.get("Retry-After", "") if status in (429, 503) else ""
-            if header.isdigit():
-                # Too long to wait inside a run: stop and record when we may return.
-                if int(header) > 120:
-                    raise RateLimited("source", datetime.now(timezone.utc) + timedelta(seconds=int(header))) from exc
-                delay = max(delay, int(header))
-            if not retryable or attempt + 1 >= attempts:
+            wait = retry_after(exc.response.headers.get("Retry-After", "")) if status in (429, 503) else None
+            last = not retryable or attempt + 1 >= attempts
+            if wait is not None:
+                # Too long to wait here, or no attempt left: record when we may return.
+                if wait > 120 or last:
+                    raise RateLimited("source", datetime.now(timezone.utc) + timedelta(seconds=wait)) from exc
+                delay = max(delay, wait)
+            if last:
                 raise
             await asyncio.sleep(delay)
+
+
+@dataclass
+class Page:
+    records: list = field(default_factory=list)
+    next_url: str | None = None
+    # Why this page shows the snapshot cannot be complete.
+    error: str | None = None
 
 
 class SourceAdapter:
@@ -138,10 +173,16 @@ class SourceAdapter:
     # Attempts per request, and minimum wait after a failed run.
     max_attempts: int | None = None
     failure_backoff_seconds = 0
+    base_url = ""
 
     @property
     def attempts(self) -> int:
         return self.max_attempts or settings.ingestion_max_retries
+
+    @property
+    def rate_key(self) -> str:
+        """Sources that share a key share one request budget."""
+        return self.name
 
     async def fetch(self, throttle: Throttle = _no_throttle) -> FetchResult:
         result = FetchResult()
@@ -149,12 +190,79 @@ class SourceAdapter:
             async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
                 await self._collect(client, throttle, result)
         except RateLimited as exc:
-            result.error, result.retry_at = str(exc), exc.retry_at
+            result.error, result.retry_at, result.resumable = str(exc), exc.retry_at, True
+        except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            # A refused page (for example an expired cursor) will not get better: start over next time.
+            result.resumable = status is None or status == 429 or status >= 500
+            result.error = f"{type(exc).__name__}: {exc}"[:500]
         except Exception as exc:
             result.error = f"{type(exc).__name__}: {exc}"[:500]
         return result
 
     async def _collect(self, client: httpx.AsyncClient, throttle: Throttle, result: FetchResult) -> None:
+        """Follow pages to the end. The same `parse` is used to replay stored responses."""
+        capture = current.get()
+        url = self.first_url()
+        visited: set[str] = set()
+        seen: set[str] = set()
+
+        def accept(page: Page, fetched_url: str) -> str | None:
+            """Add one page; return why pagination must stop abnormally, if it must."""
+            visited.add(fetched_url)
+            identities = {self.identity(item) for item in page.records if isinstance(item, dict)}
+            result.records.extend(page.records)
+            if identities - {""} and identities <= seen:
+                return "repeated page: no new listings"
+            seen.update(identities)
+            if page.error:
+                return page.error
+            if page.next_url:
+                target = httpx.URL(page.next_url)
+                if target.scheme != "https" or target.host != httpx.URL(self.base_url).host or str(target) in visited:
+                    return f"unsafe or looping next link: {page.next_url}"
+            return None
+
+        for stored in capture.prior if capture else []:
+            page = self.parse(json.loads(stored.body), stored.url)
+            capture.page(stored.url, stored.status, stored.body, len(page.records), page.next_url, stored.fetched_at)
+            result.error = accept(page, stored.url)
+            if result.error:
+                return
+            url, result.resumed = page.next_url, True
+        for _ in range(settings.ingestion_max_pages - len(visited)):
+            response, payload = await _get(client, url, throttle, self.attempts)
+            page = self.parse(payload, url)
+            if capture:
+                capture.page(url, response.status_code, response.content, len(page.records), page.next_url)
+            result.error = accept(page, url)
+            if result.error:
+                return
+            if page.next_url is None:
+                result.complete = True
+                return
+            url = page.next_url
+        result.error = f"page limit reached ({settings.ingestion_max_pages})"
+
+    def records_from(self, pages: list[tuple[str, bytes]]) -> FetchResult:
+        """Rebuild a snapshot from stored responses, without any request."""
+        result = FetchResult()
+        next_url = None
+        for url, body in pages:
+            try:
+                page = self.parse(json.loads(body), url)
+            except ValueError:
+                result.error = "stored response is not valid JSON"
+                return result
+            result.records.extend(page.records)
+            next_url, result.error = page.next_url, result.error or page.error
+        result.complete = bool(pages) and next_url is None and not result.error
+        return result
+
+    def first_url(self) -> str:
+        return self.base_url
+
+    def parse(self, payload: Any, url: str) -> Page:
         raise NotImplementedError
 
     def identity(self, raw: dict) -> str:
@@ -177,18 +285,14 @@ class RemotiveAdapter(SourceAdapter):
     max_attempts = 1  # an immediate retry would spend the daily budget during a short outage
     failure_backoff_seconds = 2 * 3600
 
-    async def _collect(self, client, throttle, result):
-        payload = await _get_json(client, self.base_url, throttle, self.attempts)
+    def parse(self, payload, url):
         batch = payload.get("jobs") if isinstance(payload, dict) else None
         if not isinstance(batch, list):
-            result.error = "invalid payload: 'jobs' is not a list"
-            return
-        result.records = batch
+            return Page(error="invalid payload: 'jobs' is not a list")
         total = payload.get("total-job-count")
         if isinstance(total, int) and total > len(batch):
-            result.error = f"truncated response: {len(batch)} of {total} jobs"
-            return
-        result.complete = True
+            return Page(batch, error=f"truncated response: {len(batch)} of {total} jobs")
+        return Page(batch)
 
     def identity(self, raw: dict) -> str:
         return str(raw.get("id") or raw.get("url") or "")
@@ -228,32 +332,15 @@ class ArbeitnowAdapter(SourceAdapter):
     base_url = "https://www.arbeitnow.com/api/job-board-api"
     rate_limit = RateLimit(min_interval_seconds=2, max_requests=400)
 
-    async def _collect(self, client, throttle, result):
-        url = httpx.URL(self.base_url, params={"page": 1})
-        visited: set[str] = set()
-        seen: set[str] = set()
-        for _ in range(settings.ingestion_max_pages):
-            visited.add(str(url))
-            payload = await _get_json(client, str(url), throttle, self.attempts)
-            batch = payload.get("data") if isinstance(payload, dict) else None
-            links = payload.get("links") if isinstance(payload, dict) else None
-            if not isinstance(batch, list) or not isinstance(links, dict) or "next" not in links:
-                result.error = "invalid payload: expected 'data' and 'links.next'"
-                return
-            identities = {self.identity(item) for item in batch if isinstance(item, dict)}
-            result.records.extend(batch)
-            if identities - {""} and identities <= seen:
-                result.error = "repeated page: no new listings"
-                return
-            seen |= identities
-            if links["next"] is None:
-                result.complete = True
-                return
-            url = httpx.URL(str(links["next"]))
-            if url.scheme != "https" or url.host != httpx.URL(self.base_url).host or str(url) in visited:
-                result.error = f"unsafe or looping next link: {url}"
-                return
-        result.error = f"page limit reached ({settings.ingestion_max_pages})"
+    def first_url(self):
+        return str(httpx.URL(self.base_url, params={"page": 1}))
+
+    def parse(self, payload, url):
+        batch = payload.get("data") if isinstance(payload, dict) else None
+        links = payload.get("links") if isinstance(payload, dict) else None
+        if not isinstance(batch, list) or not isinstance(links, dict) or "next" not in links:
+            return Page(batch if isinstance(batch, list) else [], error="invalid payload: expected 'data' and 'links.next'")
+        return Page(batch, None if links["next"] is None else str(links["next"]))
 
     def identity(self, raw: dict) -> str:
         return str(raw.get("slug") or raw.get("id") or raw.get("url") or "")
@@ -284,4 +371,3 @@ class ArbeitnowAdapter(SourceAdapter):
         return item
 
 
-ADAPTERS = {"remotive": RemotiveAdapter(), "arbeitnow": ArbeitnowAdapter()}

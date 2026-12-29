@@ -13,7 +13,10 @@ SELECT source_name,
        count(*) FILTER (WHERE last_seen_at <  now() - interval '7 days') AS older
 FROM jobs WHERE active GROUP BY 1 ORDER BY 1;
 
--- 3. Recent runs. Repeated 'partial' with "snapshot has N listings against M active"
---    means the guard is blocking deactivation for that source.
+-- 3. Recent runs. Repeated 'partial' with "snapshot has N listings against M in a recent verified one"
+--    means absences are not being counted for that source.
 SELECT source_name, status, started_at, fetched_count, inserted_count, deactivated_count, error_message
 FROM ingestion_runs ORDER BY id DESC LIMIT 20;
+
+-- 4. Proposed and applied retirements.
+SELECT id, source_name, status, job_count, active_before, created_at FROM reconciliation_batches ORDER BY id DESC LIMIT 10;

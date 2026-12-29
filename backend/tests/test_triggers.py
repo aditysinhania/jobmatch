@@ -10,7 +10,7 @@ import worker.main as worker_main
 from backend.app.core.config import settings
 from backend.app.database.db import IngestionRun, IngestionSchedule, Job, SourceRateLimit, utcnow
 from backend.app.ingestion import ratelimit, service
-from backend.app.ingestion.sources import ADAPTERS
+from backend.app.ingestion.registry import ADAPTERS
 from backend.app.main import app
 
 

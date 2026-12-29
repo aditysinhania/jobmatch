@@ -6,7 +6,8 @@ from sqlalchemy import select
 from backend.app.database.db import IngestionRun, IngestionSchedule, Job
 from backend.app.ingestion import service
 from backend.app.ingestion.locks import source_lock
-from backend.app.ingestion.sources import ADAPTERS, FetchResult, RemotiveAdapter
+from backend.app.ingestion.registry import ADAPTERS
+from backend.app.ingestion.sources import FetchResult, RemotiveAdapter
 
 
 def raw(i, **extra):
@@ -46,8 +47,9 @@ def test_any_source_field_change_is_an_update(db, monkeypatch, field, value):
     assert run(db, monkeypatch, [raw(1, **{field: value})])["updated"] == 1
 
 
-def test_deactivation_needs_two_consecutive_complete_misses(db, monkeypatch):
+def test_deactivation_needs_three_consecutive_complete_misses(db, monkeypatch):
     run(db, monkeypatch, [raw(1), raw(2)])
+    assert run(db, monkeypatch, [raw(1)])["deactivated"] == 0
     assert run(db, monkeypatch, [raw(1)])["deactivated"] == 0
     assert run(db, monkeypatch, [raw(1)])["deactivated"] == 1
     assert jobs(db)["2"].active is False
@@ -74,8 +76,10 @@ def test_untrustworthy_snapshots_never_deactivate(db, monkeypatch, records, comp
 
 def test_suspiciously_small_snapshot_never_deactivates(db, monkeypatch):
     run(db, monkeypatch, [raw(i) for i in range(10)])
-    for _ in range(3):
-        assert run(db, monkeypatch, [raw(1)])["status"] == "partial"
+    # Two small snapshots are distrusted; a repeated size becomes the baseline, and then
+    # the size of the batch still requires approval.
+    statuses = [run(db, monkeypatch, [raw(1)])["status"] for _ in range(6)]
+    assert statuses == ["partial", "partial", "completed", "completed", "completed", "completed"]
     assert all(job.active for job in jobs(db).values())
 
 

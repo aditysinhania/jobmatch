@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
 from backend.app.database.db import CandidateProfile, IngestionRun, IngestionSchedule, Job, SavedJob, utcnow
-from backend.app.ingestion.sources import ADAPTERS
+from backend.app.ingestion.registry import ADAPTERS
 from backend.app.services.fit import skill_fit
 
 COMPLETENESS = {"technical_skills": "Technical skills", "preferred_roles": "Preferred roles",
@@ -25,7 +25,8 @@ def _utc(value: datetime | None) -> datetime | None:
 def source_health(db: Session) -> list[dict]:
     sources = []
     for name, adapter in ADAPTERS.items():
-        run = db.scalar(select(IngestionRun).where(IngestionRun.source_name == name, IngestionRun.status != "running")
+        run = db.scalar(select(IngestionRun).where(IngestionRun.source_name == name, IngestionRun.status != "running",
+                                                   IngestionRun.replay_of_run_id.is_(None))
                         .order_by(IngestionRun.id.desc()).limit(1))
         schedule = db.scalar(select(IngestionSchedule).where(IngestionSchedule.source_name == name))
         success = _utc(schedule.last_success_at) if schedule else None

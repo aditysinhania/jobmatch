@@ -14,5 +14,13 @@
 - Full-text search treats punctuated skills such as C++ and C# coarsely.
 - Frontend tests cover helper functions, not components.
 
-## Open: shrink guard (not changed)
-The guard compares the unique IDs in a snapshot with **all** active rows of that source. If stale rows accumulate until active rows exceed twice a normal snapshot, every run is `partial`, so the stale rows can never be deactivated. Run `ingestion-diagnostics.sql` to check. A possible Phase 1 fix is to compare against the number of rows seen in the previous full snapshot, with tests for truncated responses. The protection stays as it is until then.
+## Phase 1 (migration 0007, additive)
+Raw storage and replay, resume, job versions, quarantine, run metrics, audited reconciliation, Greenhouse/Lever/Ashby adapters.
+
+The old guard compared each snapshot with all active rows and could lock itself. It now compares with recent verified snapshots, and the size of a retirement is limited by approval.
+
+Limitations:
+- A board that returns no jobs, or a board removed from the configuration, keeps its jobs active.
+- Board adapters are tested against documented payload shapes, not live responses.
+- A shrink that repeats becomes the new baseline; approval is then the protection.
+- A source with more than half invalid records is rejected as a whole.

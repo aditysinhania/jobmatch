@@ -1,36 +1,42 @@
 """Ingestion: fetch -> validate -> upsert (commit) -> embed (separate transaction).
 
 Run states:
-  completed     full snapshot fetched; the only state allowed to deactivate listings
-  partial       valid records were saved, but the snapshot cannot be trusted for deactivation
+  completed     full snapshot fetched; the only state that may count listings as absent
+  partial       valid records were saved, but the snapshot cannot be trusted for absences
   rejected      the snapshot was refused; no job rows were touched
   failed        nothing could be fetched or saved
   rate_limited  our request budget for the source is used up
   skipped       another run for the same source holds the lock (not recorded)
+  replayed      rebuilt offline from stored responses
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.core.config import settings
-from backend.app.database.db import IngestionRun, IngestionSchedule, Job, utcnow
+from backend.app.database.db import IngestionRun, IngestionSchedule, Job, QuarantinedRecord, utcnow
+from backend.app.ingestion import capture, history, reconcile
 from backend.app.ingestion.locks import source_lock
 from backend.app.ingestion.ratelimit import acquire, block
-from backend.app.ingestion.sources import ADAPTERS, FetchResult, SourceAdapter
+from backend.app.ingestion.registry import ADAPTERS
+from backend.app.ingestion.sources import HASHED_FIELDS, FetchResult, SourceAdapter
 from backend.app.ingestion.validation import sanitize, validate
 from backend.app.retrieval.embeddings import embed_texts, embedding_hash, embedding_text
 
 logger = logging.getLogger(__name__)
 
 COUNTERS = ("fetched", "inserted", "updated", "unchanged", "rejected", "deactivated", "embedding_failed")
+METRICS = ("valid", "duplicate", "unique", "proposed", "request", "request_failure")
+RESUME_DELAY_SECONDS = 1800
 
 
 @dataclass
@@ -39,11 +45,12 @@ class Outcome:
     error: str | None = None
     counts: Counter = field(default_factory=Counter)
     rejections: Counter = field(default_factory=Counter)
+    verified: bool = False
 
 
 def _summary(source_name: str, outcome: Outcome) -> dict:
     return {"source": source_name, "status": outcome.status, "error": outcome.error and outcome.error[:300],
-            **{name: outcome.counts[name] for name in COUNTERS}}
+            **{name: outcome.counts[name] for name in (*COUNTERS, *METRICS)}}
 
 
 def get_schedule(db: Session, source_name: str) -> IngestionSchedule:
@@ -61,19 +68,28 @@ def request_run(db: Session, source_name: str) -> None:
     db.commit()
 
 
-def apply_snapshot(db: Session, source_name: str, adapter: SourceAdapter, fetched: FetchResult) -> Outcome:
+def apply_snapshot(db: Session, source_name: str, adapter: SourceAdapter, fetched: FetchResult, run_id: int | None = None) -> Outcome:
     """Validate and upsert one snapshot. The caller commits."""
     outcome = Outcome()
     outcome.counts["fetched"] = len(fetched.records)
     seen: set[str] = set()
     valid: dict[str, dict] = {}
     unidentified = 0
+
+    def quarantine(raw, identity, reason):
+        outcome.rejections[reason] += 1
+        if run_id:
+            db.add(QuarantinedRecord(run_id=run_id, source_name=source_name, source_job_id=identity or None,
+                                     reason=reason[:200], record=json.dumps(raw, default=str)))
+
     for raw in fetched.records:
         identity = sanitize(adapter.identity(raw)) if isinstance(raw, dict) else ""
         if not identity:
             unidentified += 1
-            outcome.rejections["missing identity"] += 1
+            quarantine(raw, "", "missing identity")
             continue
+        if identity in seen:
+            outcome.counts["duplicate"] += 1
         # A listing that is present but malformed still exists at the source.
         seen.add(identity)
         try:
@@ -83,10 +99,13 @@ def apply_snapshot(db: Session, source_name: str, adapter: SourceAdapter, fetche
         if item:
             valid.setdefault(identity, item)
         else:
-            outcome.rejections[reason] += 1
+            quarantine(raw, identity, reason)
     outcome.counts["rejected"] = sum(outcome.rejections.values())
+    outcome.counts["valid"] = len(valid)
+    outcome.counts["unique"] = len(seen)
 
     if not fetched.records:
+        # Deliberately conservative: an empty answer never counts as "every listing is gone".
         outcome.status = "rejected" if fetched.complete else "failed"
         outcome.error = fetched.error or "empty snapshot"
         return outcome
@@ -97,47 +116,70 @@ def apply_snapshot(db: Session, source_name: str, adapter: SourceAdapter, fetche
     existing = {job.source_job_id: job for job in db.scalars(select(Job).where(Job.source_name == source_name))}
     active_before = sum(1 for job in existing.values() if job.active)
     now = utcnow()
+    inserted: list[Job] = []
     for identity, item in valid.items():
         job = existing.get(identity)
         if job is None:
-            db.add(Job(**item, last_seen_at=now, embedding_hash="", active=True))
+            job = Job(**item, last_seen_at=now, embedding_hash="", active=True)
+            db.add(job)
+            inserted.append(job)
             outcome.counts["inserted"] += 1
             continue
         if item["publication_date"] is None:
             item = {**item, "publication_date": job.publication_date}
         if job.content_hash != item["content_hash"] or not job.active:
-            for key, value in item.items():
-                setattr(job, key, value)
+            _change(db, job, item, run_id)
             outcome.counts["updated"] += 1
         else:
             outcome.counts["unchanged"] += 1
             flag_modified(job, "updated_at")  # keep updated_at: only last_seen_at moves
         job.active = True
         job.last_seen_at = now
-        job.missed_snapshots = 0
+        reconcile.present(job)
+    db.flush()
+    for job in inserted:
+        history.record(db, job, "created", run_id)
     # Present but rejected records must not age towards deactivation.
     for identity in seen - valid.keys():
         if identity in existing:
-            existing[identity].missed_snapshots = 0
+            reconcile.present(existing[identity])
 
-    if not fetched.complete:
+    if fetched.resumed and fetched.complete:
+        outcome.status, outcome.error = "partial", "resumed snapshot; absences are not counted"
+    elif not fetched.complete:
         outcome.status, outcome.error = "partial", fetched.error or "incomplete snapshot"
     elif unidentified:
-        outcome.status, outcome.error = "partial", "records without identity; deactivation skipped"
-    elif len(seen) < active_before * settings.ingestion_min_snapshot_ratio:
-        outcome.status = "partial"
-        outcome.error = (f"snapshot has {len(seen)} listings against {active_before} active; deactivation skipped. "
-                         "If the drop is real, set INGESTION_MIN_SNAPSHOT_RATIO=0 until a run completes.")
+        outcome.status, outcome.error = "partial", "records without identity; absences are not counted"
     else:
-        outcome.status = "completed"
-        for identity, job in existing.items():
-            if job.active and identity not in seen:
-                job.missed_snapshots += 1
-                flag_modified(job, "updated_at")
-                if job.missed_snapshots >= settings.ingestion_missed_snapshots_before_deactivation:
-                    job.active = False
-                    outcome.counts["deactivated"] += 1
+        outcome.verified = True
+        previous = reconcile.recent_sizes(db, source_name, run_id)
+        if previous and len(seen) < max(previous) * settings.ingestion_min_snapshot_ratio:
+            outcome.status = "partial"
+            outcome.error = (f"snapshot has {len(seen)} listings against {max(previous)} in a recent verified one; "
+                             "absences are not counted until it repeats")
+        else:
+            outcome.status = "completed"
+            # Without an earlier verified snapshot there is nothing to compare this one with.
+            if previous:
+                unseen = [job for identity, job in existing.items() if job.active and identity not in seen]
+                outcome.counts["deactivated"], outcome.counts["proposed"] = reconcile.reconcile(
+                    db, source_name, run_id, unseen, active_before)
     return outcome
+
+
+def _change(db: Session, job: Job, item: dict, run_id: int | None) -> None:
+    """Apply a new source state to a stored job, recording a version if anything really changed."""
+    history.ensure_baseline(db, job)
+    before, was_active = history.snapshot(job), job.active
+    for key, value in item.items():
+        setattr(job, key, value)
+    job.active = True
+    after = history.snapshot(job)
+    changed = [name for name in HASHED_FIELDS if before[name] != after[name]]
+    if not was_active:
+        history.record(db, job, "reactivated", run_id, [*changed, "active"])
+    elif changed:
+        history.record(db, job, "updated", run_id, changed)
 
 
 def embed_pending(db: Session, source_name: str) -> int:
@@ -168,7 +210,7 @@ def embed_pending(db: Session, source_name: str) -> int:
     return 0
 
 
-def _schedule_after(schedule: IngestionSchedule, adapter: SourceAdapter, outcome: Outcome, retry_at) -> None:
+def _schedule_after(schedule: IngestionSchedule, adapter: SourceAdapter, outcome: Outcome, retry_at, resumable=False) -> None:
     now = utcnow()
     interval = timedelta(hours=max(settings.ingestion_interval_hours, adapter.min_interval_hours))
     schedule.last_attempt_at = now
@@ -179,7 +221,9 @@ def _schedule_after(schedule: IngestionSchedule, adapter: SourceAdapter, outcome
         schedule.failure_count = 0
         schedule.next_run_at = now + interval
     elif outcome.status == "partial":
-        schedule.next_run_at = now + interval
+        # Come back while the stored pages are still fresh enough to continue from.
+        soon = timedelta(seconds=max(adapter.failure_backoff_seconds, RESUME_DELAY_SECONDS))
+        schedule.next_run_at = now + (min(soon, interval) if resumable else interval)
     else:
         schedule.failure_count += 1
         delay = max(adapter.failure_backoff_seconds, settings.ingestion_retry_backoff_seconds * (2 ** min(schedule.failure_count, 8)))
@@ -192,8 +236,11 @@ def _record(db: Session, run_id: int, outcome: Outcome) -> None:
     run.completed_at = utcnow()
     run.error_message = outcome.error and outcome.error[:500]
     run.rejection_summary = dict(outcome.rejections)
-    for name in COUNTERS:
+    for name in (*COUNTERS, *METRICS):
         setattr(run, f"{name}_count", outcome.counts[name])
+    run.snapshot_verified = outcome.verified
+    started = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
+    run.duration_ms = int((run.completed_at - started).total_seconds() * 1000)
 
 
 async def ingest_source(db: Session, source_name: str) -> dict:
@@ -206,29 +253,44 @@ async def ingest_source(db: Session, source_name: str) -> dict:
         db.execute(update(IngestionRun).where(IngestionRun.source_name == source_name, IngestionRun.status == "running")
                    .values(status="failed", completed_at=utcnow(), error_message="interrupted"))
         get_schedule(db, source_name).requested_at = None
-        run = IngestionRun(source_name=source_name, status="running")
+        db.commit()
+        resume = capture.resume_point(db, source_name)
+        run = IngestionRun(source_name=source_name, status="running", resumed_from_run_id=resume and resume[0])
         db.add(run)
         db.commit()
         run_id = run.id
         retry_at = None
+        recorder = capture.Capture(bind, run_id, source_name, prior=resume[1] if resume else [])
+        resumable = False
         try:
-            fetched = await adapter.fetch(lambda: acquire(bind, source_name, adapter.rate_limit))
-            retry_at = fetched.retry_at
+            token = capture.current.set(recorder)
+            try:
+                fetched = await adapter.fetch(lambda: acquire(bind, adapter.rate_key, adapter.rate_limit))
+            finally:
+                capture.current.reset(token)
+            retry_at, resumable = fetched.retry_at, fetched.resumable
             if retry_at:
-                block(bind, source_name, retry_at)
+                block(bind, adapter.rate_key, retry_at)
             if retry_at and not fetched.records:
                 outcome = Outcome(status="rate_limited", error=fetched.error)
             else:
-                outcome = apply_snapshot(db, source_name, adapter, fetched)
+                outcome = apply_snapshot(db, source_name, adapter, fetched, run_id)
             db.commit()
         except Exception as exc:
             db.rollback()
             logger.exception("ingestion failed for source=%s", source_name)
             outcome = Outcome(status="failed", error=f"{type(exc).__name__}: {exc}"[:500])
         outcome.counts["embedding_failed"] = embed_pending(db, source_name)
+        outcome.counts["request"], outcome.counts["request_failure"] = recorder.requests, recorder.failures
+        db.get(IngestionRun, run_id).resumable = resumable
         _record(db, run_id, outcome)
-        _schedule_after(get_schedule(db, source_name), adapter, outcome, retry_at)
+        _schedule_after(get_schedule(db, source_name), adapter, outcome, retry_at, resumable)
         db.commit()
+        try:
+            capture.prune(db)
+        except Exception:
+            db.rollback()
+            logger.exception("pruning raw responses failed")
         if outcome.rejections:
             logger.warning("source=%s rejected=%s", source_name, json.dumps(outcome.rejections))
         return _summary(source_name, outcome)

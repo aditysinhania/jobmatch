@@ -54,7 +54,40 @@ Job lists, saves and skill comparisons in replies are written by the server from
 
 ## Ingestion
 
-A run ends as `completed`, `partial`, `rejected`, `failed` or `rate_limited`. Only `completed` runs can deactivate listings, after a listing is missing from two in a row. A snapshot under half the active count is treated as `partial`. If a source really has shrunk, set `INGESTION_MIN_SNAPSHOT_RATIO=0` until one run completes, then restore it. `docs/ingestion-diagnostics.sql` shows whether this is happening. Each source has a stored request budget and at most one run at a time.
+A run ends as `completed`, `partial`, `rejected`, `failed`, `rate_limited` or `replayed`. Each source has a stored request budget and at most one run at a time.
+
+- **Raw responses** are stored (gzip, one copy per checksum) with run, page and URL. Bodies are removed after `INGESTION_RAW_RETENTION_DAYS` (30); checksums and metadata stay.
+- **Recovery:** a run that stops on a network error, 429, 5xx or crash is continued from its stored pages if they are under 6 hours old. A resumed snapshot updates jobs but never counts absences.
+- **Versions:** `job_versions` gets a row only when a job really changes. Invalid records go to `quarantined_records` with a reason.
+- **Retiring listings:** only full, single-pass snapshots that are at least half the size of recent ones count an absence. A job needs 3 absences spread over 24 hours. If more than 10% of a source (and more than 5 jobs) qualify, they are only proposed. Nothing is deleted. Absence from a feed does not prove a job is closed.
+
+```bash
+docker compose exec worker python -m backend.app.ingestion.cli runs          # quality metrics
+docker compose exec worker python -m backend.app.ingestion.cli batches       # proposals
+docker compose exec worker python -m backend.app.ingestion.cli show 1        # random sample
+docker compose exec worker python -m backend.app.ingestion.cli apply 1       # or: reject 1, revert 1
+docker compose exec worker python -m backend.app.ingestion.cli quarantine 12
+docker compose exec worker python -m backend.app.ingestion.cli replay 12     # dry run; add --apply
+docker compose exec worker python -m backend.app.ingestion.cli probe lever:acme
+```
+
+Replay makes no requests, never retires a job and never overwrites data newer than the replayed run.
+
+## Company job boards
+
+Greenhouse, Lever and Ashby are off until boards are listed in `.env`, then restart `api` and `worker`:
+
+```
+LEVER_BOARDS=acme=Acme Labs,other
+```
+
+| Source | What its documentation says |
+|---|---|
+| [Lever](https://github.com/lever/postings-api) | published postings are public and may be scraped by third parties |
+| [Greenhouse](https://docs.greenhouse.io/job-board.html) | GET needs no authentication; may be rate limited; nothing on third-party aggregation |
+| [Ashby](https://developers.ashbyhq.com/docs/public-job-posting-api) | public API for showing your own postings; nothing on third-party aggregation |
+
+Silence is not permission: check an employer's own terms before enabling its board. Request limits here are our own conservative choice. Use `probe` to see how many India/Bengaluru and early-career roles a board has. Boards that appeared in a web search for India roles (not live-tested, not enabled): `greenhouse:nirmata`, `lever:weekdayworks`, `lever:stable-money1`, `lever:drivetrain`, `lever:kobie`, `ashby:ema`.
 
 ## Sessions and production
 

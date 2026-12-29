@@ -34,10 +34,21 @@ class Settings(BaseSettings):
     ingestion_max_retries: int = 3
     ingestion_retry_backoff_seconds: float = 2.0
     ingestion_max_pages: int = 50
-    # Deactivation safety: a listing must be absent from this many consecutive complete snapshots.
-    ingestion_missed_snapshots_before_deactivation: int = 2
-    # A snapshot smaller than this fraction of the active listings is not trusted for deactivation.
+    # Deactivation safety: a listing must be absent from this many consecutive verified snapshots...
+    ingestion_missed_snapshots_before_deactivation: int = 3
+    # ...and for at least this long, so that back-to-back manual runs are not separate evidence.
+    ingestion_min_absence_hours: int = 24
+    # A snapshot under this fraction of the recent verified snapshots is not trusted.
     ingestion_min_snapshot_ratio: float = 0.5
+    # A batch above both limits waits for approval (python -m backend.app.ingestion.cli).
+    ingestion_approval_fraction: float = 0.1
+    ingestion_approval_min_jobs: int = 5
+    ingestion_raw_retention_days: int = 30
+    ingestion_resume_max_age_minutes: int = 360
+    # Comma-separated board tokens, optionally "token=Company name". Empty means the source is off.
+    greenhouse_boards: str = ""
+    lever_boards: str = ""
+    ashby_boards: str = ""
     ingestion_embedding_batch_size: int = 32
     worker_poll_seconds: int = 60
 
