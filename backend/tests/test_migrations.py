@@ -113,3 +113,21 @@ def test_ingestion_audit_migration_keeps_data_and_reverses(scratch):
     alembic(url, "downgrade", "0006_search_vector")
     assert scalar(engine, "SELECT count(*) FROM jobs") == 1
     alembic(url, "upgrade", "head")
+
+
+def test_normalized_fields_migration_keeps_data_and_restores_source_values(scratch):
+    engine, url = scratch
+    alembic(url, "upgrade", "0007_ingestion_audit")
+    with engine.begin() as connection:
+        job = insert_job(connection, "arbeitnow", "a", "https://example.com/a")
+        connection.execute(text("INSERT INTO saved_jobs (session_id, job_id, saved_at) VALUES ('s', :j, now())"), {"j": job})
+    alembic(url, "upgrade", "head")
+    alembic(url, "check")
+    assert scalar(engine, "SELECT transform_version FROM jobs") == 0 and scalar(engine, "SELECT description FROM jobs") == "d"
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE jobs SET transform_version = 1, experience_level = 'unknown', "
+                                "source_fields = '{\"observed\": {\"experience_level\": \"mid\"}}'"))
+    alembic(url, "downgrade", "0007_ingestion_audit")
+    assert scalar(engine, "SELECT experience_level FROM jobs") == "mid"
+    assert scalar(engine, "SELECT count(*) FROM saved_jobs") == 1
+    alembic(url, "upgrade", "head")

@@ -24,8 +24,18 @@ class GroqNotConfigured(RuntimeError):
     pass
 
 
+def format_salary(job: Job) -> str | None:
+    """Figures found in the description, when the source has no salary field."""
+    if job.salary_min is None and job.salary_max is None:
+        return None
+    low, high = job.salary_min, job.salary_max
+    amount = f"{low:,.0f} - {high:,.0f}" if low and high and low != high else f"up to {high:,.0f}" if low is None else f"from {low:,.0f}" if high is None else f"{low:,.0f}"
+    period = f" per {job.salary_period}" if job.salary_period else ""
+    return f"{job.salary_currency + ' ' if job.salary_currency else ''}{amount}{period}"
+
+
 def serialize_job(job: Job, score: float | None = None, explanation: str | None = None) -> dict:
-    return {"id": job.id, "source_name": job.source_name, "source_job_id": job.source_job_id, "title": job.title, "company_name": job.company_name, "description": to_plain_text(job.description), "required_skills": job.required_skills or [], "preferred_skills": job.preferred_skills or [], "location": job.location, "work_mode": job.work_mode, "employment_type": job.employment_type, "experience_level": job.experience_level, "salary_range": job.salary_range, "application_url": job.application_url, "company_website": job.company_website, "publication_date": job.publication_date, "active": job.active, "relevance_score": score, "match_explanation": explanation}
+    return {"id": job.id, "source_name": job.source_name, "source_job_id": job.source_job_id, "title": job.title, "company_name": job.company_name, "description": job.description_text or to_plain_text(job.description), "required_skills": job.required_skills or [], "preferred_skills": job.preferred_skills or [], "location": job.location, "work_mode": job.work_mode, "employment_type": job.employment_type, "experience_level": job.experience_level, "salary_range": job.salary_range or format_salary(job), "application_url": job.application_url, "company_website": job.company_website, "publication_date": job.publication_date, "active": job.active, "relevance_score": score, "match_explanation": explanation, "country": job.country, "region": job.region, "city": job.city, "eligibility": job.eligibility or [], "skills": job.skills, "salary_min": job.salary_min, "salary_max": job.salary_max, "salary_currency": job.salary_currency, "salary_period": job.salary_period, "level_basis": (job.classification or {}).get("level"), "duplicate_of": job.canonical_job_id}
 
 
 TOOLS: list[Any] = [

@@ -6,7 +6,7 @@ from backend.app.retrieval.search import whole_word_match
 
 
 def listing_text(job) -> str:
-    return " ".join([job.title or "", job.description or "", ", ".join(job.required_skills or [])])
+    return " ".join([job.title or "", job.description_text or job.description or "", ", ".join(job.required_skills or [])])
 
 
 def has_skill(profile, skill: str) -> bool:

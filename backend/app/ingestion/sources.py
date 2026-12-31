@@ -317,6 +317,7 @@ class RemotiveAdapter(SourceAdapter):
             "company_website": raw.get("company_website") or None,
             "publication_date": parse_date(raw.get("publication_date")),
             "inferred_fields": ["experience_level"] if not raw.get("experience_level") else [],
+            "source_extra": {},
         }
         item["content_hash"] = hash_content(item)
         return item
@@ -366,6 +367,7 @@ class ArbeitnowAdapter(SourceAdapter):
             "company_website": None,
             "publication_date": parse_date(raw.get("created_at")),
             "inferred_fields": ["experience_level", "employment_type"],
+            "source_extra": {"job_types": [clean_text(x) for x in raw.get("job_types") or []][:10], "remote": bool(raw.get("remote"))},
         }
         item["content_hash"] = hash_content(item)
         return item

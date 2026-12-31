@@ -18,7 +18,7 @@ export default function JobCard({ job, onSave, savedIds, compact = false }) {
     <div className="job-meta">
       <span><MapPin size={14} />{job.location || 'Location not listed'}</span>
       <span><BriefcaseBusiness size={14} />{job.employment_type === 'unknown' ? 'Type not listed' : words(job.employment_type)}</span>
-      <span><Clock3 size={14} />{levelLabel(job.experience_level)}</span>
+      <span><Clock3 size={14} />{levelLabel(job.experience_level, job.level_basis)}</span>
       {job.publication_date && <span>Posted {new Date(job.publication_date).toLocaleDateString()}</span>}
     </div>
     {!compact && <><p className="job-description">{description.length > 280 ? `${description.slice(0, 280)}…` : description}</p>

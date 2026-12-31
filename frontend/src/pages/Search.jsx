@@ -66,7 +66,7 @@ export default function SearchPage({ search, setSearch, onSave, savedIds }) {
         <datalist id="locations">{(facets.locations || []).map(o => <option key={o.value} value={o.value} />)}</datalist>
         <input aria-label="Company" maxLength={200} placeholder="Company" value={draft.company} onChange={e => setDraft({ ...draft, company: e.target.value })} />
         <Select label="Work mode" value={search.work_mode} onChange={v => change({ work_mode: v })} options={facets.work_modes} />
-        <Select label="Experience" value={search.experience_level} onChange={v => change({ experience_level: v })} options={facets.experience_levels} format={levelLabel} />
+        <Select label="Experience" value={search.experience_level} onChange={v => change({ experience_level: v })} options={facets.experience_levels} format={level => levelLabel(level, true)} />
         <Select label="Type" value={search.employment_type} onChange={v => change({ employment_type: v })} options={facets.employment_types} />
         <Select label="Source" value={search.source} onChange={v => change({ source: v })} options={facets.sources} />
         <select aria-label="Posted" value={search.date_posted} onChange={e => change({ date_posted: e.target.value })}>
@@ -83,7 +83,7 @@ export default function SearchPage({ search, setSearch, onSave, savedIds }) {
     <div className="results-heading" aria-live="polite">
       <div>{result && <><strong>{result.capped ? 'Top ' : ''}{result.total.toLocaleString()} roles</strong><span>{search.query ? ` matching “${search.query}”` : ''}</span></>}</div>
     </div>
-    {result?.profile_levels && <p className="hint">Showing {result.profile_levels.filter(l => l !== 'unknown').map(l => levelLabel(l).toLowerCase()).join(', ')} roles based on your profile. Choose an experience filter to change this.</p>}
+    {result?.profile_levels && <p className="hint">Showing {result.profile_levels.filter(l => l !== 'unknown').map(l => levelLabel(l, true).toLowerCase()).join(', ')} roles based on your profile. Choose an experience filter to change this.</p>}
     <div className="search-results">
       {error ? <EmptyState title="Search failed"><p role="alert">{error}</p><button className="secondary-button" onClick={load}>Try again</button></EmptyState>
         : loading ? <Loading label="Searching…" />

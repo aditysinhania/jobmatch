@@ -89,6 +89,23 @@ LEVER_BOARDS=acme=Acme Labs,other
 
 Silence is not permission: check an employer's own terms before enabling its board. Request limits here are our own conservative choice. Use `probe` to see how many India/Bengaluru and early-career roles a board has. Boards that appeared in a web search for India roles (not live-tested, not enabled): `greenhouse:nirmata`, `lever:weekdayworks`, `lever:stable-money1`, `lever:drivetrain`, `lever:kobie`, `ashby:ema`.
 
+## Cleaning and normalization
+
+New and changed listings are normalized during ingestion. Source values stay as received; results go to separate columns (`description_text`, `country`, `region`, `city`, `eligibility`, `skills`, `salary_min/max/currency/period`). Level, work mode and employment type are `unknown` when the listing gives no evidence.
+
+Stored jobs change only when you run these (take a `pg_dump` backup first):
+
+```bash
+docker compose exec worker python -m backend.app.transform.cli quality           # stored vs current rules, per source
+docker compose exec worker python -m backend.app.transform.cli audit             # why work mode, type and skill figures change
+docker compose exec worker python -m backend.app.transform.cli reprocess         # dry run
+docker compose exec worker python -m backend.app.transform.cli reprocess --apply # re-embeds jobs whose text changed
+docker compose exec worker python -m backend.app.transform.cli dedup             # dry run; add --apply to mark
+docker compose exec worker python -m backend.app.transform.cli restore           # undo reprocess
+```
+
+Reprocessing is not an observation: it leaves `last_seen_at`, `updated_at`, content hashes, versions and reconciliation alone. Changes are logged in `job_transforms`. Duplicates are only marked (`canonical_job_id`); nothing is hidden or deleted. After changing a rule, raise `TRANSFORM_VERSION` in `transform/pipeline.py`.
+
 ## Sessions and production
 
 Session routes need a session from `POST /api/session`; it expires after `SESSION_TTL_HOURS` without use. With `ENVIRONMENT=production`, startup fails unless `SECRET_KEY` (32+ characters), `ADMIN_TOKEN` (24+), the database password (12+) and a specific `FRONTEND_ORIGIN` are set. `POSTGRES_PASSWORD` only applies when the volume is first created.

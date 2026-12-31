@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import Boolean, DDL, DateTime, event, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import Boolean, DDL, DateTime, Float, event, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 from pgvector.sqlalchemy import Vector
@@ -60,6 +60,39 @@ class Job(Base):
     missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    # Normalized values, written by backend.app.transform. transform_version 0 means never transformed.
+    description_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    region: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    eligibility: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    skills: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    salary_min: Mapped[float | None] = mapped_column(Float, nullable=True)
+    salary_max: Mapped[float | None] = mapped_column(Float, nullable=True)
+    salary_currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    salary_period: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    classification: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # The source's own level, mode and type, plus details only the raw record has.
+    source_fields: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    transform_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Set when another source lists the same opening. The row itself is kept.
+    canonical_job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL", name="fk_jobs_canonical_job"), nullable=True)
+    duplicate_basis: Mapped[str | None] = mapped_column(String(30), nullable=True)
+
+
+class JobTransform(Base):
+    """What reprocessing changed. Source changes are recorded in job_versions instead."""
+    __tablename__ = "job_transforms"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    changes: Mapped[dict] = mapped_column(JSON)
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+if IS_POSTGRES:
+    Index("ix_jobs_city", Job.city)
+    Index("ix_jobs_country", Job.country)
 
 
 SEARCH_VECTOR_SQL = ("to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(company_name, '') || ' ' || "

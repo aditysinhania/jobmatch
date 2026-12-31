@@ -14,6 +14,7 @@ from backend.app.database.db import IS_POSTGRES, Job, CandidateProfile
 from backend.app.retrieval.embeddings import cosine_similarity, embed_text, embedding_text
 from backend.app.retrieval.levels import profile_levels
 from backend.app.retrieval.rrf import reciprocal_rank_fusion
+from backend.app.transform import location as places
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ LEVEL_WORDS = {"intern", "interns", "internship", "internships", "entry", "level
 VARIANTS = (
     ("ml", "machine learning"), ("ai", "artificial intelligence"), ("frontend", "front-end", "front end"),
     ("backend", "back-end", "back end"), ("fullstack", "full-stack", "full stack"), ("js", "javascript"),
-    ("ts", "typescript"), ("postgres", "postgresql"), ("k8s", "kubernetes"), ("developer", "engineer", "entwickler"),
+    ("bengaluru", "bangalore"), ("gurugram", "gurgaon"), ("ts", "typescript"), ("postgres", "postgresql"), ("k8s", "kubernetes"), ("developer", "engineer", "entwickler"),
 )
 
 
@@ -79,7 +80,7 @@ def score_job(
     skills = skills or []
 
     title = job.title or ""
-    description = job.description or ""
+    description = getattr(job, "description_text", None) or job.description or ""
     required_skills = job.required_skills or []
     job_location = job.location or ""
 
@@ -156,7 +157,7 @@ def score_job(
 
     if profile and profile.preferred_locations:
         if any(
-            _phrase_matches(location, job_location)
+            _phrase_matches(location, job_location) or (getattr(job, "city", None) and places.lookup(location)[0] == job.city)
             for location in profile.preferred_locations
         ):
             location_score = 1.0
@@ -256,7 +257,10 @@ def _filters(stmt, *, location=None, work_mode=None, employment_type=None, exper
     if company:
         stmt = stmt.where(_contains(Job.company_name, company))
     if location:
-        stmt = stmt.where(_contains(Job.location, location))
+        # The text as written, plus other spellings of a recognised city or country.
+        city, country = places.lookup(location)
+        also = [Job.city == city] if city else [Job.country == country] if country else []
+        stmt = stmt.where(or_(_contains(Job.location, location), *also))
     if date_posted:
         days = {"24h": 1, "7d": 7, "30d": 30}.get(date_posted)
         if days:
@@ -337,7 +341,7 @@ def _has(spellings: tuple[str, ...], text: str) -> bool:
 
 
 def _corpus(job: Job) -> str:
-    return " ".join([job.title, job.company_name, job.description, *(job.required_skills or []), job.location or ""])
+    return " ".join([job.title, job.company_name, job.description_text or job.description, *(job.required_skills or []), job.location or ""])
 
 
 def _embed(text: str) -> list[float]:

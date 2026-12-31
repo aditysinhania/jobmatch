@@ -42,7 +42,7 @@ class BoardAdapter(SourceAdapter):
     def identity(self, raw: dict) -> str:
         return str(raw.get("id") or "")
 
-    def _item(self, raw, *, title, description, location, url, mode=None, employment="unknown", published=None) -> dict:
+    def _item(self, raw, *, title, description, location, url, mode=None, employment="unknown", published=None, extra=None) -> dict:
         title, description = clean_text(title), clean_text(description)
         location = clean_text(location) or "Unknown"
         item = {
@@ -52,6 +52,7 @@ class BoardAdapter(SourceAdapter):
             "experience_level": "internship" if employment == "internship" else infer_experience(title, description),
             "salary_range": None, "application_url": str(url or ""), "company_website": None,
             "publication_date": parse_date(published), "inferred_fields": ["experience_level"],
+            "source_extra": extra or {},
         }
         item["content_hash"] = hash_content(item)
         return item
@@ -106,7 +107,9 @@ class LeverAdapter(BoardAdapter):
         return self._item(raw, title=raw.get("text"), description=" ".join(sections), location=categories.get("location"),
                           url=raw.get("hostedUrl"), mode=_MODES.get(str(raw.get("workplaceType")).lower()),
                           employment=_employment(categories.get("commitment")),
-                          published=created / 1000 if isinstance(created, (int, float)) else None)
+                          published=created / 1000 if isinstance(created, (int, float)) else None,
+                          extra={"workplace": raw.get("workplaceType"), "commitment": categories.get("commitment"),
+                                 "salary": raw.get("salaryRange")})
 
 
 class AshbyAdapter(BoardAdapter):
@@ -130,7 +133,8 @@ class AshbyAdapter(BoardAdapter):
         mode = _MODES.get(str(raw.get("workplaceType")).lower()) or ("remote" if raw.get("isRemote") else None)
         return self._item(raw, title=raw.get("title"), description=raw.get("descriptionHtml") or raw.get("descriptionPlain"),
                           location=raw.get("location"), url=raw.get("jobUrl"), mode=mode,
-                          employment=_employment(raw.get("employmentType")), published=raw.get("publishedAt"))
+                          employment=_employment(raw.get("employmentType")), published=raw.get("publishedAt"),
+                          extra={"workplace": raw.get("workplaceType"), "remote": bool(raw.get("isRemote"))})
 
 
 PROVIDERS = {cls.provider: cls for cls in (GreenhouseAdapter, LeverAdapter, AshbyAdapter)}

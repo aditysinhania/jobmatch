@@ -24,6 +24,17 @@ class JobOut(BaseModel):
     active: bool = True
     relevance_score: float | None = None
     match_explanation: str | None = None
+    country: str | None = None
+    region: str | None = None
+    city: str | None = None
+    eligibility: list[str] = []
+    skills: dict[str, list[str]] | None = None
+    salary_min: float | None = None
+    salary_max: float | None = None
+    salary_currency: str | None = None
+    salary_period: str | None = None
+    level_basis: str | None = None
+    duplicate_of: int | None = None
 
 
 Sort = Literal["relevance", "latest", "recommended"]

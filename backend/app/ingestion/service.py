@@ -31,6 +31,7 @@ from backend.app.ingestion.registry import ADAPTERS
 from backend.app.ingestion.sources import HASHED_FIELDS, FetchResult, SourceAdapter
 from backend.app.ingestion.validation import sanitize, validate
 from backend.app.retrieval.embeddings import embed_texts, embedding_hash, embedding_text
+from backend.app.transform import pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -120,18 +121,20 @@ def apply_snapshot(db: Session, source_name: str, adapter: SourceAdapter, fetche
     for identity, item in valid.items():
         job = existing.get(identity)
         if job is None:
-            job = Job(**item, last_seen_at=now, embedding_hash="", active=True)
+            job = new_job(item, now)
             db.add(job)
             inserted.append(job)
             outcome.counts["inserted"] += 1
             continue
         if item["publication_date"] is None:
             item = {**item, "publication_date": job.publication_date}
-        if job.content_hash != item["content_hash"] or not job.active:
+        if (job.content_hash != item["content_hash"] or not job.active
+                or history.extra_changes(job, item.get("source_extra"))):
             _change(db, job, item, run_id)
             outcome.counts["updated"] += 1
         else:
             outcome.counts["unchanged"] += 1
+            _record_extra(job, item.get("source_extra"))
             flag_modified(job, "updated_at")  # keep updated_at: only last_seen_at moves
         job.active = True
         job.last_seen_at = now
@@ -167,19 +170,44 @@ def apply_snapshot(db: Session, source_name: str, adapter: SourceAdapter, fetche
     return outcome
 
 
+def new_job(item: dict, seen_at) -> Job:
+    item = dict(item)
+    extra = item.pop("source_extra", None)
+    job = Job(**item, last_seen_at=seen_at, embedding_hash="", active=True)
+    pipeline.transform(job, extra)
+    return job
+
+
 def _change(db: Session, job: Job, item: dict, run_id: int | None) -> None:
     """Apply a new source state to a stored job, recording a version if anything really changed."""
     history.ensure_baseline(db, job)
     before, was_active = history.snapshot(job), job.active
+    item = dict(item)
+    extra = item.pop("source_extra", None)
+    source_changes = history.extra_changes(job, extra)
     for key, value in item.items():
         setattr(job, key, value)
+    job.source_fields = {"observed": {name: item[name] for name in pipeline.OBSERVED}, **({"extra": extra} if extra is not None else {})}
     job.active = True
     after = history.snapshot(job)
-    changed = [name for name in HASHED_FIELDS if before[name] != after[name]]
+    changed = [name for name in HASHED_FIELDS if before[name] != after[name]] + source_changes
     if not was_active:
         history.record(db, job, "reactivated", run_id, [*changed, "active"])
     elif changed:
         history.record(db, job, "updated", run_id, changed)
+    pipeline.transform(job, extra)
+
+
+def _record_extra(job: Job, extra: dict | None) -> None:
+    """Keep source details for an unchanged listing, so that a later change to them can be seen.
+
+    Jobs that were never normalized are not normalized here; that is left to an explicit reprocess.
+    """
+    if extra is None or extra == (job.source_fields or {}).get("extra"):
+        return
+    job.source_fields = {**(job.source_fields or {}), "extra": extra}
+    if job.transform_version:
+        pipeline.transform(job, extra)
 
 
 def embed_pending(db: Session, source_name: str) -> int:
@@ -188,10 +216,10 @@ def embed_pending(db: Session, source_name: str) -> int:
     Runs after job data is committed, so a model failure never loses data; the next run retries.
     """
     pending: list[tuple[int, str, str]] = []
-    rows = db.execute(select(Job.id, Job.title, Job.company_name, Job.description, Job.required_skills, Job.location, Job.embedding_hash)
+    rows = db.execute(select(Job.id, Job.title, Job.company_name, Job.description, Job.description_text, Job.required_skills, Job.location, Job.embedding_hash)
                       .where(Job.source_name == source_name, Job.active.is_(True)))
     for row in rows:
-        text = embedding_text(title=row.title, company_name=row.company_name, description=row.description, required_skills=row.required_skills, location=row.location)
+        text = embedding_text(title=row.title, company_name=row.company_name, description=row.description_text or row.description, required_skills=row.required_skills, location=row.location)
         digest = embedding_hash(text)
         if digest != row.embedding_hash:
             pending.append((row.id, text, digest))

@@ -13,6 +13,9 @@ fetch -> raw_pages (committed per page) -> validate -> upsert + versions + quara
 ```
 Every source implements `SourceAdapter.parse`, used both for live pagination and for replay, so the two cannot drift. Each company board is its own source (`lever:acme`); boards of one provider share a request budget. `reconcile.py` owns retiring listings; its batches and items are the audit trail.
 
+## Transformation (`transform/`)
+`pipeline.derive` is a pure function of the preserved source values plus `source_fields` (the source's own labels and source-only details). Ingestion calls it for new and changed listings; `reprocess` applies it to stored rows under the source lock. `job_versions` records source changes (hashed fields, plus `source.*` entries for source-only details), `job_transforms` records normalization changes. `dedup` links cross-source copies by canonical URL, or company + title + location.
+
 ## Retrieval (`retrieval/search.py`)
 - SQL filters define the candidate set.
 - Keyword: stored generated `jobs.search_vector` with a GIN index (migration 0006). SQLite uses `LIKE`.

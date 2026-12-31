@@ -26,5 +26,6 @@ export function timeAgo(value, now = Date.now()) {
   return `${Math.round(minutes / 1440)}d ago`
 }
 
-export const levelLabel = level => ({ internship: 'Internship', entry: 'Entry level', senior: 'Senior' }[level] || 'Level not stated')
+// `basis` is set once a listing is normalized; before that "mid" only meant no level was found.
+export const levelLabel = (level, basis) => ({ internship: 'Internship', entry: 'Entry level', senior: 'Senior', mid: basis ? 'Mid level' : null }[level] || 'Level not stated')
 export const words = value => (value || 'unknown').replaceAll('_', ' ')

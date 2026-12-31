@@ -16,6 +16,8 @@ def sanitize(value):
         return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, list):
         return [sanitize(v) for v in value]
+    if isinstance(value, dict):
+        return {sanitize(k): sanitize(v) for k, v in value.items()}
     return value
 
 

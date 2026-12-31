@@ -27,15 +27,18 @@ def _escape(value: str) -> str:
     return re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", " ".join((value or "").split()))
 
 
-def _level(value: str) -> str:
-    # The classifier uses "mid" when a listing gives no level.
-    return {"internship": "internship", "entry": "entry level", "senior": "senior"}.get(value, "not stated")
+def _level(job) -> str:
+    # Before normalization "mid" only meant that no level was found.
+    labels = {"internship": "internship", "entry": "entry level", "senior": "senior"}
+    if job.transform_version:
+        labels["mid"] = "mid level"
+    return labels.get(job.experience_level, "not stated")
 
 
 def _job_block(number: int, job, profile) -> str:
     matched, missing = skill_fit(profile, job)
     lines = [f"{number}. **{_escape(job.title)}**, {_escape(job.company_name)} (#{job.id})",
-             f"   - {_escape(job.location or 'Location not listed')} · {job.work_mode} · level: {_level(job.experience_level)}",
+             f"   - {_escape(job.location or 'Location not listed')} · {job.work_mode} · level: {_level(job)}",
              f"   - Salary: {_escape(job.salary_range) if job.salary_range else 'not listed'}"]
     if not job.active:
         lines.append("   - No longer listed at the source")

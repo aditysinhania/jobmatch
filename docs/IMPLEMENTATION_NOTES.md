@@ -24,3 +24,14 @@ Limitations:
 - Board adapters are tested against documented payload shapes, not live responses.
 - A shrink that repeats becomes the new baseline; approval is then the protection.
 - A source with more than half invalid records is rejected as a whole.
+
+## Phase 2 (migration 0008, additive)
+
+Limitations:
+- The location gazetteer is small; unlisted and ambiguous places (for example Cambridge) stay unknown.
+- Level, work mode, skill and salary rules are English/German keyword rules. They can miss or misread phrasing; `classification` stores the basis of each label.
+- After `reprocess --apply`, "Mid level" and "On-site" filters return fewer jobs, because unsupported labels become `unknown`.
+- Salary is read only from explicit statements; nothing is estimated or converted.
+- Deduplication is exact matching only, and is not rerun automatically.
+- Source-only details (Lever pay, workplace and commitment; Arbeitnow job types) are versioned from the first time they are recorded. A change that happened before that first recording cannot be detected.
+- Raw responses expire after 30 days; older jobs are reprocessed from stored columns only.

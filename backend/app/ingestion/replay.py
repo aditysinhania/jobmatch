@@ -61,13 +61,13 @@ def replay(db: Session, run_id: int, apply: bool = False) -> dict:
             if job is None:
                 result["new"] += 1
                 if apply:
-                    job = Job(**item, last_seen_at=_aware(original.started_at), embedding_hash="", active=True)
+                    job = service.new_job(item, _aware(original.started_at))
                     db.add(job)
                     db.flush()
                     history.record(db, job, "created", record.id)
             elif not job.active or _aware(job.last_seen_at) > cutoff:
                 result["newer_in_database"] += 1
-            elif job.content_hash != item["content_hash"]:
+            elif job.content_hash != item["content_hash"] or history.extra_changes(job, item.get("source_extra")):
                 result["changed"] += 1
                 if apply:
                     if item["publication_date"] is None:
